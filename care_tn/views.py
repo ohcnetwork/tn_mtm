@@ -1,0 +1,250 @@
+from care.emr.models.organization import Organization
+from care.emr.models.patient import Patient, PatientOrganization
+from care.security.authorization import AuthorizationController, AuthorizationHandler
+from care.utils.pagination.care_pagination import CareLimitOffsetPagination
+from django.db import transaction
+from django.db.models import Exists, OuterRef, Q
+from django.shortcuts import get_object_or_404
+from django.utils.functional import cached_property
+from drf_spectacular.utils import extend_schema, extend_schema_view
+from rest_framework import status
+from rest_framework.decorators import action
+from rest_framework.exceptions import APIException, PermissionDenied
+from rest_framework.parsers import JSONParser
+from rest_framework.permissions import SAFE_METHODS
+from rest_framework.response import Response
+from rest_framework.views import APIView
+from rest_framework.viewsets import ModelViewSet
+
+from care_tn.models import Household
+from care_tn.nhm_households import (
+    NHMImportError,
+    configured_nhm_shop,
+    fetch_nhm_addresses,
+    new_nhm_households,
+    save_nhm_households,
+)
+from care_tn.permissions import HouseholdPermissions
+from care_tn.serializers import (
+    HouseholdPatientSerializer,
+    HouseholdSerializer,
+    NHMHouseholdImportRequestSerializer,
+    NHMHouseholdImportResultSerializer,
+)
+
+
+class HouseholdOrganizationAccess:
+    allow_view_only = False
+
+    @cached_property
+    def organization(self):
+        return get_object_or_404(
+            Organization.objects.all(), external_id=self.kwargs["organization_id"]
+        )
+
+    def permissions_controller(self, request):
+        organization = self.organization
+        permissions = [HouseholdPermissions.can_manage_tn_households.name]
+        if self.allow_view_only and request.method in SAFE_METHODS:
+            permissions.append(HouseholdPermissions.can_view_tn_households.name)
+        if not AuthorizationHandler().check_permission_in_organization(
+            permissions,
+            request.user,
+            [organization.pk, *organization.parent_cache],
+        ):
+            raise PermissionDenied(
+                "You do not have household access in this organization."
+            )
+        return True
+
+
+class NHMHouseholdImportUnavailable(APIException):
+    status_code = status.HTTP_502_BAD_GATEWAY
+    default_detail = (
+        "NHM did not return household data. Check the details or try again later."
+    )
+    default_code = "nhm_household_import_unavailable"
+
+
+class NHMHouseholdImportView(HouseholdOrganizationAccess, APIView):
+    parser_classes = (JSONParser,)
+
+    @extend_schema(
+        request=NHMHouseholdImportRequestSerializer,
+        responses=NHMHouseholdImportResultSerializer,
+    )
+    def post(self, request, organization_id):
+        serializer = NHMHouseholdImportRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+
+        ration_shop_code = data["ration_shop_code"]
+        if not request.user.is_superuser:
+            ration_shop_code = configured_nhm_shop(
+                self.organization.external_id, ration_shop_code
+            )
+            if ration_shop_code is None:
+                raise PermissionDenied(
+                    "This ration shop is not configured for the selected organization."
+                )
+
+        dry_run = data["dry_run"]
+        try:
+            addresses = fetch_nhm_addresses(
+                ration_shop_code,
+                district_id=data["district_id"],
+                taluk_id=data["taluk_id"],
+                village_id=data["village_id"],
+            )
+            if dry_run:
+                created = len(
+                    new_nhm_households(
+                        self.organization.pk, addresses, ration_shop_code
+                    )
+                )
+            else:
+                created = save_nhm_households(
+                    self.organization.pk,
+                    addresses,
+                    ration_shop_code,
+                    actor=request.user,
+                )
+        except NHMImportError:
+            raise NHMHouseholdImportUnavailable from None
+
+        return Response(
+            {
+                "fetched": len(addresses),
+                "created": created,
+                "skipped": len(addresses) - created,
+                "dry_run": dry_run,
+            }
+        )
+
+
+class HouseholdPagination(CareLimitOffsetPagination):
+    def get_paginated_response_schema(self, schema):
+        return {
+            "type": "object",
+            "required": ["count", "results"],
+            "properties": {"count": {"type": "integer"}, "results": schema},
+        }
+
+
+@extend_schema_view(
+    list=extend_schema(responses=HouseholdSerializer(many=True)),
+    retrieve=extend_schema(responses=HouseholdSerializer),
+    create=extend_schema(
+        request=HouseholdSerializer, responses={201: HouseholdSerializer}
+    ),
+    update=extend_schema(request=HouseholdSerializer, responses=HouseholdSerializer),
+    partial_update=extend_schema(
+        request=HouseholdSerializer, responses=HouseholdSerializer
+    ),
+    destroy=extend_schema(responses={204: None}),
+)
+class HouseholdViewSet(HouseholdOrganizationAccess, ModelViewSet):
+    allow_view_only = True
+    serializer_class = HouseholdSerializer
+    pagination_class = HouseholdPagination
+    lookup_field = "external_id"
+    lookup_url_kwarg = "household_id"
+    lookup_value_converter = "uuid"
+
+    def get_queryset(self):
+        if getattr(self, "swagger_fake_view", False):
+            return Household.objects.none()
+        households = Household.objects.filter(
+            organization=self.organization
+        ).select_related("organization")
+        if self.request.method in ("PATCH", "PUT", "DELETE"):
+            return households.select_for_update(of=("self",))
+        return households
+
+    def perform_create(self, serializer):
+        serializer.save(
+            organization=self.organization,
+            created_by=self.request.user,
+            updated_by=self.request.user,
+        )
+
+    @transaction.atomic
+    def update(self, request, *args, **kwargs):
+        return super().update(request, *args, **kwargs)
+
+    def perform_update(self, serializer):
+        serializer.save(updated_by=self.request.user)
+
+    @transaction.atomic
+    def destroy(self, request, *args, **kwargs):
+        return super().destroy(request, *args, **kwargs)
+
+    def perform_destroy(self, instance):
+        instance.deleted = True
+        instance.updated_by = self.request.user
+        instance.save(update_fields=["deleted", "updated_by", "modified_date"])
+
+    def filter_visible_patients(self, patients):
+        return AuthorizationController.call(
+            "get_filtered_patients", patients, self.request.user
+        )
+
+    def organization_patients(self, patients):
+        organization_id = self.organization.pk
+        assignments = PatientOrganization.objects.filter(
+            patient_id=OuterRef("pk"),
+            organization__deleted=False,
+        ).filter(
+            Q(organization_id=organization_id)
+            | Q(organization__parent_cache__contains=[organization_id])
+        )
+        geographic_membership = Q(geo_organization__deleted=False) & (
+            Q(geo_organization_id=organization_id)
+            | Q(geo_organization__parent_cache__contains=[organization_id])
+        )
+        return patients.filter(geographic_membership | Exists(assignments))
+
+    @extend_schema(responses=HouseholdPatientSerializer(many=True))
+    @action(detail=True, methods=["get"])
+    def patients(self, request, *args, **kwargs):
+        household = self.get_object()
+        patients = self.filter_visible_patients(
+            self.organization_patients(household.patients.all())
+        ).order_by("name", "pk")
+        page = self.paginate_queryset(patients)
+        if page is not None:
+            return self.get_paginated_response(
+                HouseholdPatientSerializer(page, many=True).data
+            )
+        return Response(HouseholdPatientSerializer(patients, many=True).data)
+
+    @extend_schema(request=None, responses={204: None})
+    @action(
+        detail=True,
+        methods=["put"],
+        url_path="patients/<uuid:patient_id>",
+        url_name="patient-membership",
+    )
+    @transaction.atomic
+    def add_patient(self, request, patient_id, *args, **kwargs):
+        household = self.get_object()
+        patients = self.organization_patients(Patient.objects.all())
+        patient = get_object_or_404(
+            self.filter_visible_patients(patients), external_id=patient_id
+        )
+        household.patients.add(patient)
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+    @extend_schema(request=None, responses={204: None})
+    @add_patient.mapping.delete
+    @transaction.atomic
+    def remove_patient(self, request, patient_id, *args, **kwargs):
+        household = self.get_object()
+        patient = (
+            self.filter_visible_patients(household.patients.all())
+            .filter(external_id=patient_id)
+            .first()
+        )
+        if patient is not None:
+            household.patients.remove(patient)
+        return Response(status=status.HTTP_204_NO_CONTENT)

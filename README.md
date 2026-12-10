@@ -1,0 +1,144 @@
+# Care Tamil Nadu
+
+This Care backend plug manages households and their patient memberships. A household belongs to one Care organization, and its address is the only required field in the request body. The organization comes from the URL and cannot be changed through the household API.
+
+## Create the organization hierarchy roots
+
+Run this from the Care checkout with the plug registered:
+
+```sh
+python manage.py create_tn_organization_roots
+```
+
+The command creates **Revenue**, **LSGD**, and **Health** as separate top-level government organizations and prints their Care UUIDs. Reruns report the existing roots with the same UUIDs. Matching existing roots retain their settings. The command reports ambiguous or soft-deleted matches and rolls back the batch. The geography import remains a separate command for the workbook's Tamil Nadu tree.
+
+## Import Tamil Nadu geography
+
+With the plug registered and Care's database migrated, run this from the Care checkout:
+
+```sh
+python manage.py import_tn_geography --dry-run
+python manage.py import_tn_geography
+```
+
+From the Tamil Nadu workspace, run the same import in the backend container:
+
+```sh
+./.agent/compose.sh exec backend python manage.py import_tn_geography
+```
+
+The command reads the bundled [tamil_nadu_geography.csv](care_tn/data/tamil_nadu_geography.csv). The dry run validates the full CSV and shows counts without touching the database. The import writes the tree in one transaction and reports created, updated and unchanged rows. Reruns match stable source keys and retain Care UUIDs. A source key that would move an existing organization or match a soft-deleted record fails the import.
+
+The CSV comes from the `Master 03 08042019 0033` worksheet in `TN Geo Mapping.xlsx`. It creates 320,017 organization records, including 32 source districts and 203,593 streets. The current government directory lists 38 districts. [Government district directory](https://igod.gov.in/sg/TN/E042/organizations)
+
+| Area | Care organization hierarchy after the state and district |
+| --- | --- |
+| Rural | Block Panchayat → Village Panchayat → Habitation → Street |
+| Urban | Corporation, Municipality or Town Panchayat → Ward where identified → Locality where supplied → Street |
+
+The tree follows Care's government organization metadata conventions. Tamil Nadu's Rural Development and Panchayat Raj Department places habitations within Village Panchayats. The Local Government Directory describes urban wards, the distinct rural panchayat tiers and the separate revenue hierarchy. [Tamil Nadu Rural Development and Panchayat Raj](https://tnrd.tn.gov.in/schemes/st_thai.php) · [Local Government Directory](https://panchayat.gov.in/lgd/)
+
+The 385 source blocks match the state's 2019–20 count of Panchayat Unions or Block Panchayats. The workbook groups streets under 13,610 rural panchayat identifiers scoped to their blocks. The same policy note counts 12,524 Village Panchayats, so these imported groupings reflect the workbook's mappings. [Tamil Nadu 2019–20 policy note](https://www.tnrd.tn.gov.in/policynotes/42%20-%20RDPR%20-%20POLICY%20NOTE%20-%202019%20-%20ENGLISH.pdf#page=54)
+
+Twelve streets have a missing or non-single ward in the workbook. They attach to the closest identified parent and retain the available ward value in source metadata. Street metadata also preserves available health and revenue references, since HUDs, PHCs, HSCs, taluks and revenue villages are separate from the local-government tree. Workbook identifiers are retained as source identifiers. [Tamil Nadu Health and Family Welfare Department](https://nhm.tn.gov.in/wp-content/uploads/2026/06/NCD-GO.-Ms.-No.-91-HFW-EAP-II-2-dept_11.pdf)
+
+Two workbook GIDs for Perur Town Panchayat (13824 and 14030) map to one organization. The underlying street keeps its original GID. [Coimbatore district local body register](https://coimbatore.nic.in/local-bodies/)
+
+To regenerate the CSV from that workbook, run this from the plug repository:
+
+```sh
+python scripts/build_geography_csv.py "/path/to/TN Geo Mapping.xlsx" care_tn/data/tamil_nadu_geography.csv
+```
+
+## Install in Care
+
+Install this Python package into the Care environment and register it with `ADDITIONAL_PLUGS` in both the API and Celery processes. For a local editable installation, substitute the absolute path to the plugin repository:
+
+```sh
+python -m pip install -e /path/to/care_tn
+export ADDITIONAL_PLUGS='[{"name":"care_tn","package_name":"/path/to/care_tn","version":"","configs":{}}]'
+python manage.py migrate
+python manage.py sync_permissions_roles
+```
+
+Merge the plug entry with any existing `ADDITIONAL_PLUGS` entries. For a deployment, use the package or Git URL installed by that deployment. The plug was developed against Care `31c18d017c672628cf07013299935abb6cef3696`.
+
+## Organization roles
+
+| Permission slug | Access |
+| --- | --- |
+| `can_view_tn_households` | List and view households and their visible patients |
+| `can_manage_tn_households` | View, create, edit and delete households, and add or remove patients |
+
+After running `sync_permissions_roles`, grant the appropriate permission to a Care role and assign the role in the household's organization or one of its ancestors. The plug creates no default grants to existing roles. Care superusers retain their usual access.
+
+The patient list and membership operations also apply Care's patient list visibility. A patient can be added if their geographic organization or a current explicit organization assignment is in the household's organization or a descendant. The patient list applies that same affiliation check each time it is read. A patient may be linked to more than one household.
+
+## API
+
+All paths are relative to `/api/care_tn/organizations/{organization_id}/households/`. Every path identifier is a Care UUID. The collection lists households owned directly by the selected organization.
+
+| Method | Relative path | Request and result |
+| --- | --- | --- |
+| GET | `./` | Paginated household list |
+| POST | `./` | `{"address":"12 Market Street"}` → 201 |
+| GET | `{household_id}/` | Household details |
+| PUT, PATCH | `{household_id}/` | Update the address |
+| DELETE | `{household_id}/` | Soft-delete the household → 204 |
+| GET | `{household_id}/patients/` | Paginated list of visible members |
+| PUT | `{household_id}/patients/{patient_id}/` | Add a member → 204 |
+| DELETE | `{household_id}/patients/{patient_id}/` | Remove a visible member → 204 |
+| POST | `import-nhm/` | Preview or apply an NHM address import |
+
+The list endpoints accept `limit` and `offset` and return `{"count": ..., "results": [...]}`. Household records contain `id`, `organization` and `address`. Patient summaries contain `id`, `name`, `gender` and `year_of_birth`.
+
+Membership writes take no request body and can be retried. Adding a patient who is unavailable to the caller returns 404. Removing an absent or invisible member returns 204.
+
+## Import household addresses from NHM
+
+In Care, open an organization's **Households** tab. You can also choose **NHM household import** in your user menu and search for the target organization. Enter the ration-shop code and any NHM location IDs, select **Preview import**, then confirm to create households. The browser receives record counts and the backend keeps the NHM credentials.
+
+Set `NHM_USERNAME` and `NHM_PASSWORD` in the **Care API service** environment for UI imports. Use the same optional `NHM_JWT_SECRET` described below. Care superusers can import any shop. Other staff need `can_manage_tn_households` for the target organization and a shop assignment in the backend's `NHM_ORGANIZATION_SHOPS` JSON configuration. Use the exact target Care organization UUID as the key and an array of its NHM shop codes as the value:
+
+```json
+{
+  "363ecf4e-69fd-4f74-966d-441d3d729b48": ["EXAMPLE01"]
+}
+```
+
+`POST import-nhm/` accepts `ration_shop_code`, optional `district_id`, `taluk_id` and `village_id`, and `dry_run` (defaults to true). The response contains `fetched`, `created`, `skipped` and `dry_run`. In a preview, `created` is the number of households that would be created. Confirmation retrieves the current NHM result using the same filters. Care records the confirming staff user on newly created households.
+
+### Run from the command line
+
+Run `python manage.py migrate care_tn` after upgrading the plug. Set `NHM_USERNAME` and `NHM_PASSWORD` in the environment of the process running the command. The integration assumes HTTP Basic authentication. It sends a POST to the documented NHM HTTPS endpoint and decodes the response locally.
+
+```sh
+python manage.py import_nhm_households \
+  --organization "$CARE_ORG_UUID" \
+  --ration-shop-code "$RATION_SHOP_CODE" \
+  --dry-run
+```
+
+The organization UUID is the Care organization that should own the imported households. Optional `--district-id`, `--taluk-id`, and `--village-id` values belong to NHM's API. The command sends the literal `null` for omitted IDs. Confirm the dry-run counts, then omit `--dry-run` to apply the import.
+
+In the local Compose workspace, pass exported credentials to the backend command by variable name:
+
+```sh
+./.agent/compose.sh exec -e NHM_USERNAME -e NHM_PASSWORD backend \
+  python manage.py import_nhm_households \
+  --organization "$CARE_ORG_UUID" \
+  --ration-shop-code "$RATION_SHOP_CODE" \
+  --dry-run
+```
+
+If NHM supplies its HS256 signing key, set `NHM_JWT_SECRET` in the command environment. For Compose, also pass `-e NHM_JWT_SECRET`. With only the username and password, the command relies on HTTPS server certificate verification for the origin and integrity of the response and decodes the JWT as a data envelope. The command validates the documented household list and rejects an invalid response before it writes households.
+
+NHM supplies addresses without household IDs. The importer deduplicates imported addresses within an organization by Unicode, case, and whitespace normalization. It preserves the original spelling, treats an address changed by NHM as a new record, and leaves existing household records and patient memberships intact. A repeated address can represent more than one actual household. The command reports counts and keeps credentials, tokens, and addresses out of its output.
+
+## Tests
+
+Run the focused suite from Care with this plug registered and a separate PostgreSQL test database:
+
+```sh
+python manage.py test care_tn.tests
+```
