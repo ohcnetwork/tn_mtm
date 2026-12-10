@@ -90,9 +90,36 @@ All paths are relative to `/api/care_tn/organizations/{organization_id}/househol
 | DELETE | `{household_id}/patients/{patient_id}/` | Remove a visible member → 204 |
 | POST | `import-nhm/` | Preview or apply an NHM address import |
 
-The list endpoints accept `limit` and `offset` and return `{"count": ..., "results": [...]}`. Household records contain `id`, `organization` and `address`. Patient summaries contain `id`, `name`, `gender` and `year_of_birth`.
+The list endpoints accept `limit` and `offset` and return `{"count": ..., "results": [...]}`. Household records contain `id`, `organization`, `address`, `tags`, `latitude` and `longitude`. Patient summaries contain `id`, `name`, `gender` and `year_of_birth`.
 
 Membership writes take no request body and can be retried. Adding a patient who is unavailable to the caller returns 404. Removing an absent or invisible member returns 204.
+
+### Household tags
+
+Open the organization's **Households** tab to view labels, filter by a label, or edit tags if you have `can_manage_tn_households`. Households begin with an empty list.
+
+`POST`, `PUT` and `PATCH` accept an optional `tags` array of labels up to 100 characters each. Use `PATCH` to update the tags by themselves:
+
+```json
+{
+  "tags": ["Follow-up", "Visited"]
+}
+```
+
+A supplied array replaces the current tags. Send `{"tags":[]}` to clear them. Omitting the field on update preserves the current tags. Tags are shared within the household's organization, with the first saved spelling used for case-insensitive matches. Use `?tag=Follow-up` on the household list to match a complete label regardless of case.
+
+### Household coordinates
+
+Staff with household management access can save the location from the **Households** tab. The household write API accepts optional top-level coordinates in decimal degrees:
+
+```json
+{
+  "latitude": "8.714500",
+  "longitude": "77.756700"
+}
+```
+
+Latitude is between −90 and 90 and longitude is between −180 and 180. Coordinates are stored as a pair and returned as decimal strings. For a household with no location, supply both values. Set both to `null` to clear a saved point. Address-only creates and NHM imports start with both values unset.
 
 ## Import household addresses from NHM
 

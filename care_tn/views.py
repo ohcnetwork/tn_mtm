@@ -6,7 +6,7 @@ from django.db import transaction
 from django.db.models import Exists, OuterRef, Q
 from django.shortcuts import get_object_or_404
 from django.utils.functional import cached_property
-from drf_spectacular.utils import extend_schema, extend_schema_view
+from drf_spectacular.utils import OpenApiParameter, extend_schema, extend_schema_view
 from rest_framework import status
 from rest_framework.decorators import action
 from rest_framework.exceptions import APIException, PermissionDenied
@@ -16,7 +16,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework.viewsets import ModelViewSet
 
-from care_tn.models import Household
+from care_tn.models import Household, normalize_household_tag
 from care_tn.nhm_households import (
     NHMImportError,
     configured_nhm_shop,
@@ -132,7 +132,14 @@ class HouseholdPagination(CareLimitOffsetPagination):
 
 
 @extend_schema_view(
-    list=extend_schema(responses=HouseholdSerializer(many=True)),
+    list=extend_schema(
+        parameters=[
+            OpenApiParameter(
+                "tag", str, description="Match a complete tag label, ignoring case."
+            )
+        ],
+        responses=HouseholdSerializer(many=True),
+    ),
     retrieve=extend_schema(responses=HouseholdSerializer),
     create=extend_schema(
         request=HouseholdSerializer, responses={201: HouseholdSerializer}
@@ -157,6 +164,15 @@ class HouseholdViewSet(HouseholdOrganizationAccess, ModelViewSet):
         households = Household.objects.filter(
             organization=self.organization
         ).select_related("organization")
+        if self.action == "list":
+            tag = normalize_household_tag(self.request.query_params.get("tag", ""))
+            if tag:
+                households = households.filter(
+                    tags__organization_id=self.organization.pk,
+                    tags__normalized_name=tag,
+                )
+        if self.action in ("list", "retrieve"):
+            households = households.prefetch_related("tags")
         if self.request.method in ("PATCH", "PUT", "DELETE"):
             return households.select_for_update(of=("self",))
         return households
