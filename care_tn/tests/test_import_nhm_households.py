@@ -94,7 +94,6 @@ class ImportNHMHouseholdsTests(TestCase):
             {
                 "rationShopCode": SHOP_CODE,
                 "districtId": 9,
-                "talukId": "null",
                 "villageId": 8004,
             },
         )
@@ -112,6 +111,16 @@ class ImportNHMHouseholdsTests(TestCase):
         )
         for sensitive_value in (ADDRESS, token, USERNAME, PASSWORD):
             self.assertNotIn(sensitive_value, output)
+
+    def test_shop_only_import_omits_location_parameters(self):
+        self.set_response(self.success(ADDRESS))
+
+        self.run_import()
+
+        self.post.assert_called_once()
+        self.assertEqual(
+            self.post.call_args.kwargs["params"], {"rationShopCode": SHOP_CODE}
+        )
 
     def test_repeat_import_deduplicates_normalized_addresses_by_organization(self):
         manual = Household.objects.create(

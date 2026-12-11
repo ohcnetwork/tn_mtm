@@ -126,7 +126,7 @@ Latitude is between −90 and 90 and longitude is between −180 and 180. Coordi
 
 ## Import household addresses from NHM
 
-In Care, open an organization's **Households** tab. You can also choose **NHM household import** in your user menu and search for the target organization. Enter the ration-shop code and any NHM location IDs, select **Preview import**, then confirm to create households. The browser receives record counts and the backend keeps the NHM credentials.
+In **MTM survey**, open the destination village or habitation and choose **Import households from a ration shop**. Enter the ration-shop code, preview the record counts, then confirm to create household address records directly under the selected organization. The village is the Care destination. The shop code determines which addresses NHM returns. Use the Aadhaar lookup within an imported household to add its members.
 
 Set `NHM_USERNAME` and `NHM_PASSWORD` in the **Care API service** environment for UI imports. Use the same optional `NHM_JWT_SECRET` described below. Care superusers can import any shop. Other staff need `can_manage_tn_households` for the target organization and a shop assignment in the backend's `NHM_ORGANIZATION_SHOPS` JSON configuration. Use the exact target Care organization UUID as the key and an array of its NHM shop codes as the value:
 
@@ -136,7 +136,7 @@ Set `NHM_USERNAME` and `NHM_PASSWORD` in the **Care API service** environment fo
 }
 ```
 
-`POST import-nhm/` accepts `ration_shop_code`, optional `district_id`, `taluk_id` and `village_id`, and `dry_run` (defaults to true). The response contains `fetched`, `created`, `skipped` and `dry_run`. In a preview, `created` is the number of households that would be created. Confirmation retrieves the current NHM result using the same filters. Care records the confirming staff user on newly created households.
+`POST import-nhm/` accepts `ration_shop_code`, optional `district_id`, `taluk_id` and `village_id`, and `dry_run` (defaults to true). Care omits unset location filters from the NHM request. The response contains `fetched`, `created`, `skipped` and `dry_run`. In a preview, `created` is the number of households that would be created. Confirmation retrieves the current NHM result using the same filters. Care records the confirming staff user on newly created households.
 
 ### Run from the command line
 
@@ -149,7 +149,7 @@ python manage.py import_nhm_households \
   --dry-run
 ```
 
-The organization UUID is the Care organization that should own the imported households. Optional `--district-id`, `--taluk-id`, and `--village-id` values belong to NHM's API. The command sends the literal `null` for omitted IDs. Confirm the dry-run counts, then omit `--dry-run` to apply the import.
+The organization UUID is the Care organization that should own the imported households. Optional `--district-id`, `--taluk-id`, and `--village-id` values belong to NHM's API. The command sends only the location IDs you provide. Confirm the dry-run counts, then omit `--dry-run` to apply the import.
 
 In the local Compose workspace, pass exported credentials to the backend command by variable name:
 

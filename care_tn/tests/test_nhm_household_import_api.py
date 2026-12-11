@@ -2,15 +2,15 @@ import json
 import os
 from unittest.mock import patch
 
-from care.emr.models.organization import Organization, OrganizationUser
-from care.security.models import PermissionModel, RoleModel, RolePermission
-from care.users.models import User
 from django.core.handlers.base import BaseHandler
 from django.db import connection
 from django.urls import resolve, reverse
 from rest_framework import status
 from rest_framework.test import APITestCase
 
+from care.emr.models.organization import Organization, OrganizationUser
+from care.security.models import PermissionModel, RoleModel, RolePermission
+from care.users.models import User
 from care_tn.models import Household
 from care_tn.nhm_households import NHMImportError
 from care_tn.permissions import HouseholdPermissions
@@ -142,8 +142,19 @@ class NHMHouseholdImportAPITests(APITestCase):
             "OTHER", district_id=None, taluk_id=None, village_id=None
         )
 
-    def test_apply_is_idempotent_and_attributes_households_to_staff_user(self):
-        body = {"ration_shop_code": "TEST-01", "dry_run": False}
+    def test_import_by_shop_code_lists_households_in_the_selected_village(self):
+        body = {"ration_shop_code": "TEST-01"}
+        preview = self.client.post(self.url, {**body, "dry_run": True}, format="json")
+        self.assertEqual(preview.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            preview.data, {"fetched": 3, "created": 2, "skipped": 1, "dry_run": True}
+        )
+        self.fetch.assert_called_once_with(
+            "TEST-01", district_id=None, taluk_id=None, village_id=None
+        )
+        self.assertFalse(Household.objects.exists())
+
+        body["dry_run"] = False
         response = self.client.post(self.url, body, format="json")
         self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
         self.assertEqual(
@@ -164,6 +175,16 @@ class NHMHouseholdImportAPITests(APITestCase):
             ).count(),
             2,
         )
+        for village, count in ((self.organization, 2), (self.sibling, 0)):
+            with self.subTest(village=village.name):
+                households = self.client.get(
+                    reverse(
+                        "tn-household-list",
+                        kwargs={"organization_id": village.external_id},
+                    )
+                )
+                self.assertEqual(households.status_code, status.HTTP_200_OK)
+                self.assertEqual(households.data["count"], count)
 
     def test_provider_errors_are_sanitized_and_create_no_households(self):
         private_error = "Internal response containing private input"

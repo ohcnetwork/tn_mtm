@@ -7,9 +7,9 @@ from uuid import UUID
 
 import jwt
 import requests
-from care.emr.models.organization import Organization
 from django.db import transaction
 
+from care.emr.models.organization import Organization
 from care_tn.models import Household
 
 NHM_ENDPOINT = "https://makkalsevai.tn.gov.in/sfdb/dataservices/NHM/nhm-api/getList"
@@ -51,11 +51,16 @@ def fetch_nhm_addresses(ration_shop_code, *, district_id, taluk_id, village_id):
         message = "Set NHM_USERNAME and NHM_PASSWORD in the command environment."
         raise NHMImportError(message)
     signing_key = os.getenv("NHM_JWT_SECRET") or None
+    location_filters = {
+        "districtId": district_id,
+        "talukId": taluk_id,
+        "villageId": village_id,
+    }
     parameters = {
         "rationShopCode": ration_shop_code,
-        "districtId": district_id if district_id is not None else "null",
-        "talukId": taluk_id if taluk_id is not None else "null",
-        "villageId": village_id if village_id is not None else "null",
+        **{
+            name: value for name, value in location_filters.items() if value is not None
+        },
     }
 
     try:
