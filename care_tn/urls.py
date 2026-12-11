@@ -3,7 +3,7 @@ from django.urls import path
 from rest_framework.routers import SimpleRouter
 
 from care_tn.pds_views import PDSHouseholdImportView, PDSHouseholdLookupView
-from care_tn.views import HouseholdViewSet, NHMHouseholdImportView
+from care_tn.views import HouseholdStatsView, HouseholdViewSet, NHMHouseholdImportView
 
 router = SimpleRouter(use_regex_path=False)
 router.register(
@@ -12,6 +12,7 @@ router.register(
     basename="tn-household",
 )
 urlpatterns = [
+    path("households/stats/", HouseholdStatsView.as_view(), name="tn-household-stats"),
     path(
         "organizations/<uuid:organization_id>/households/lookup-aadhaar/",
         transaction.non_atomic_requests(PDSHouseholdLookupView.as_view()),

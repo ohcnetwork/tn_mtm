@@ -75,6 +75,12 @@ The upgrade grants household viewing to all active existing roles, including cus
 
 The patient list and membership operations also apply Care's patient list visibility. A patient can be added if their geographic organization or a current explicit organization assignment is in the household's organization or a descendant. The patient list applies that same affiliation check each time it is read. A patient may be linked to more than one household.
 
+## Organization household stats
+
+`POST /api/care_tn/households/stats/` accepts `{"organization_ids": ["<Care organization UUID>"]}` with up to 200 organization UUIDs. Each result has `organization`, `total`, `verified`, `not_verified`, and `not_visited` and includes households at that organization and all levels below it. A household tagged both **Address verified** and **Visited, not verified** counts as verified.
+
+Care returns results for organizations the caller can view or manage, including zero totals for accessible organizations with no households. The endpoint groups households once per owning organization and adds those counts to requested ancestors. Apply the migration to install the PostgreSQL index on organization ancestry.
+
 ## API
 
 All paths are relative to `/api/care_tn/organizations/{organization_id}/households/`. Every path identifier is a Care UUID. The collection lists households owned directly by the selected organization.

@@ -94,6 +94,24 @@ class HouseholdPatientSerializer(serializers.ModelSerializer):
         read_only_fields = fields
 
 
+class HouseholdStatsRequestSerializer(serializers.Serializer):
+    organization_ids = serializers.ListField(
+        child=serializers.UUIDField(), allow_empty=False, max_length=200
+    )
+
+
+class OrganizationHouseholdStatsSerializer(serializers.Serializer):
+    organization = serializers.UUIDField()
+    total = serializers.IntegerField(min_value=0)
+    verified = serializers.IntegerField(min_value=0)
+    not_verified = serializers.IntegerField(min_value=0)
+    not_visited = serializers.IntegerField(min_value=0)
+
+
+class HouseholdStatsResponseSerializer(serializers.Serializer):
+    results = OrganizationHouseholdStatsSerializer(many=True)
+
+
 class NHMHouseholdImportRequestSerializer(serializers.Serializer):
     ration_shop_code = serializers.CharField(max_length=64)
     district_id = serializers.IntegerField(min_value=1, allow_null=True, default=None)

@@ -16,6 +16,7 @@ from care.emr.models.organization import Organization
 from care.emr.models.patient import Patient
 from care.security.authorization import AuthorizationController, AuthorizationHandler
 from care.utils.pagination.care_pagination import CareLimitOffsetPagination
+from care_tn.household_stats import household_stats, organizations_with_household_access
 from care_tn.models import (
     Household,
     PDSHouseholdMember,
@@ -34,6 +35,8 @@ from care_tn.provider_errors import HouseholdProviderUnavailable
 from care_tn.serializers import (
     HouseholdPatientSerializer,
     HouseholdSerializer,
+    HouseholdStatsRequestSerializer,
+    HouseholdStatsResponseSerializer,
     NHMHouseholdImportRequestSerializer,
     NHMHouseholdImportResultSerializer,
 )
@@ -62,6 +65,25 @@ class HouseholdOrganizationAccess:
                 "You do not have household access in this organization."
             )
         return True
+
+
+class HouseholdStatsView(APIView):
+    parser_classes = (JSONParser,)
+
+    @extend_schema(
+        request=HouseholdStatsRequestSerializer,
+        responses=HouseholdStatsResponseSerializer,
+    )
+    def post(self, request):
+        serializer = HouseholdStatsRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        organizations = organizations_with_household_access(
+            request.user, serializer.validated_data["organization_ids"]
+        )
+        result = HouseholdStatsResponseSerializer(
+            {"results": household_stats(organizations)}
+        )
+        return Response(result.data)
 
 
 class NHMHouseholdImportUnavailable(APIException):
