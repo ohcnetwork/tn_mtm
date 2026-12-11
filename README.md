@@ -71,7 +71,7 @@ Merge the plug entry with any existing `ADDITIONAL_PLUGS` entries. For a deploym
 | `can_manage_tn_households` | View, create, edit and delete households, and add or remove patients |
 | `can_lookup_tn_households_by_aadhaar` | Look up and import a PDS household from a government organization where staff have the required role permissions |
 
-The upgrade grants household viewing to all active existing roles, including custom roles. `sync_permissions_roles` keeps the grant on built-in roles. Assign roles in the household's organization or one of its ancestors. Grant household management and Aadhaar lookup to the custom roles responsible for those tasks. Aadhaar imports also require Care's `can_list_patients` and `can_create_patient` in the same organization scope.
+The upgrade grants household viewing to all active existing roles, including custom roles. `sync_permissions_roles` keeps the grant on built-in roles and grants household management and Aadhaar lookup to **Administrator**. Care already grants this role `can_list_patients` and `can_create_patient`, which Aadhaar imports also require. Assign roles in the household's organization or one of its ancestors. Grant these permissions to custom roles responsible for the same tasks.
 
 The patient list and membership operations also apply Care's patient list visibility. A patient can be added if their geographic organization or a current explicit organization assignment is in the household's organization or a descendant. The patient list applies that same affiliation check each time it is read. A patient may be linked to more than one household.
 

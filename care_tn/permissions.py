@@ -1,7 +1,7 @@
 from enum import Enum
 
 from care.security.permissions.constants import Permission, PermissionContext
-from care.security.roles.role import RoleController
+from care.security.roles.role import ADMINISTRATOR, RoleController
 
 
 class HouseholdPermissions(Enum):
@@ -15,11 +15,11 @@ class HouseholdPermissions(Enum):
         "Can Manage Tamil Nadu Households",
         "Create, update and delete households and manage patient membership",
         PermissionContext.ORGANIZATION,
-        [],
+        [ADMINISTRATOR],
     )
     can_lookup_tn_households_by_aadhaar = Permission(
         "Can Look Up Tamil Nadu Households by Aadhaar",
         "Look up and import PDS households in assigned government organizations",
         PermissionContext.ORGANIZATION,
-        [],
+        [ADMINISTRATOR],
     )
