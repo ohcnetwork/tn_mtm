@@ -27,17 +27,13 @@ from care.emr.resources.patient_identifier.default_expression_evaluator import (
 from care.security.authorization import AuthorizationController
 from care_tn.models import Household, PDSHouseholdMember, patients_in_organization
 from care_tn.pds_households import MIN_BIRTH_YEAR, PDSLookupError, fetch_pds_household
+from care_tn.provider_errors import HouseholdProviderUnavailable, ProviderFailure
 from care_tn.serializers import HouseholdSerializer
 
 PREVIEW_TTL = 600
 MIN_IDENTITY_KEY_LENGTH = 32
 MAX_PHONE_LENGTH = 14
 PHONE_NUMBER = TypeAdapter(PhoneNumber)
-
-
-class PDSImportUnavailable(APIException):
-    status_code = status.HTTP_503_SERVICE_UNAVAILABLE
-    default_detail = "Aadhaar household lookup is currently unavailable."
 
 
 class PDSPreviewExpired(APIException):
@@ -85,7 +81,7 @@ def preview_key(token):
 def create_pds_preview(organization, user, *, aadhaar, household_id=None):
     secret = os.getenv("PDS_IDENTITY_KEY", "")
     if len(secret) < MIN_IDENTITY_KEY_LENGTH:
-        raise PDSImportUnavailable
+        raise HouseholdProviderUnavailable("PDS", ProviderFailure.CONFIGURATION)
     if household_id is not None:
         get_object_or_404(
             Household, organization=organization, external_id=household_id
@@ -108,7 +104,7 @@ def create_pds_preview(organization, user, *, aadhaar, household_id=None):
     ]
     if len(set(member_keys)) != len(member_keys):
         message = "PDS returned members whose identities could not be distinguished."
-        raise PDSLookupError(message)
+        raise PDSLookupError(message, failure=ProviderFailure.RESPONSE)
 
     phones = [normalize_phone(member.phone_number) for member in family.members]
     shared_phone = next((phone for phone in phones if phone), "")
@@ -140,7 +136,7 @@ def create_pds_preview(organization, user, *, aadhaar, household_id=None):
         "members": members,
     }
     if not cache.add(preview_key(token), stored, timeout=PREVIEW_TTL):
-        raise PDSImportUnavailable
+        raise HouseholdProviderUnavailable("PDS", ProviderFailure.PREVIEW_CACHE)
     return {"token": token, "address": family.address, "members": members}
 
 

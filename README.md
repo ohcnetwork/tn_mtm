@@ -184,6 +184,10 @@ Care checks staff permissions on the selected government organization. A lookup 
 
 Care sends the Aadhaar in the lookup request body, then forwards it in the URL path required by PDS. Keep URL logging for the PDS path disabled on outbound proxies. The raw Aadhaar, provider response and ration-card number are excluded from Care's stored records and API responses. Only the normalized preview goes into the shared API cache for the token lifetime.
 
+### Troubleshoot provider failures
+
+NHM ration-shop import and PDS Aadhaar lookup call separate endpoints on the same SFDB host. For a `502` from Care, check the response `detail` and `code`, or search the API logs for `Household provider failure`. The diagnostic distinguishes network, TLS, timeout, upstream HTTP status, response format and signature failures. For a `503`, check the specified Care API configuration or the preview cache. The diagnostic reports the failure category and upstream HTTP status where available. For NHM, the dry-run command above can also be run inside the deployed API container to check its network and configuration.
+
 ## Tests
 
 Run the focused suite from Care with this plug registered and a separate PostgreSQL test database:

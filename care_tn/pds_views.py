@@ -16,12 +16,12 @@ from care_tn.pds_households import (
     PDSLookupUnavailable,
 )
 from care_tn.pds_import import (
-    PDSImportUnavailable,
     create_pds_preview,
     load_pds_preview,
     save_pds_preview,
 )
 from care_tn.permissions import HouseholdPermissions
+from care_tn.provider_errors import HouseholdProviderUnavailable, ProviderFailure
 from care_tn.serializers import (
     HouseholdSerializer,
     PDSHouseholdImportRequestSerializer,
@@ -93,8 +93,14 @@ class PDSHouseholdLookupView(PDSHouseholdView):
         except PDSHouseholdNotFound:
             raise NotFound("No PDS household was found for this Aadhaar.") from None
         except PDSLookupUnavailable:
-            raise PDSImportUnavailable from None
-        except PDSLookupError:
+            raise HouseholdProviderUnavailable(
+                "PDS", ProviderFailure.CONFIGURATION
+            ) from None
+        except PDSLookupError as error:
+            if error.failure is not None:
+                raise HouseholdProviderUnavailable(
+                    "PDS", error.failure, upstream_status=error.upstream_status
+                ) from None
             raise PDSProviderFailure from None
         return Response(PDSHouseholdPreviewSerializer(preview).data)
 

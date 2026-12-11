@@ -2,6 +2,7 @@ import json
 import os
 from unittest.mock import patch
 
+import requests
 from django.core.handlers.base import BaseHandler
 from django.db import connection
 from django.urls import resolve, reverse
@@ -12,8 +13,9 @@ from care.emr.models.organization import Organization, OrganizationUser
 from care.security.models import PermissionModel, RoleModel, RolePermission
 from care.users.models import User
 from care_tn.models import Household
-from care_tn.nhm_households import NHMImportError
+from care_tn.nhm_households import NHMImportError, fetch_nhm_addresses
 from care_tn.permissions import HouseholdPermissions
+from care_tn.provider_errors import ProviderFailure
 
 
 class NHMHouseholdImportAPITests(APITestCase):
@@ -195,6 +197,52 @@ class NHMHouseholdImportAPITests(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_502_BAD_GATEWAY)
         self.assertNotIn(private_error, str(response.data))
         self.assertFalse(Household.objects.exists())
+
+    def test_provider_failure_codes_expose_only_safe_details(self):
+        private_error = "Internal response containing private input"
+        scenarios = (
+            (ProviderFailure.CONFIGURATION, None, status.HTTP_503_SERVICE_UNAVAILABLE),
+            (ProviderFailure.HTTP_STATUS, 403, status.HTTP_502_BAD_GATEWAY),
+        )
+        for failure, upstream_status, expected_status in scenarios:
+            with self.subTest(failure=failure):
+                self.fetch.side_effect = NHMImportError(
+                    private_error, failure=failure, upstream_status=upstream_status
+                )
+                with self.assertLogs(
+                    "care_tn.provider_errors", level="WARNING"
+                ) as logs:
+                    response = self.client.post(
+                        self.url, {"ration_shop_code": "TEST-01"}, format="json"
+                    )
+                self.assertEqual(response.status_code, expected_status)
+                self.assertEqual(response.data["code"], f"nhm_{failure.value}")
+                self.assertNotIn(private_error, str(response.data))
+                self.assertIn(f"reason={failure.value}", logs.output[0])
+                self.assertNotIn(private_error, logs.output[0])
+                if upstream_status is not None:
+                    self.assertIn(str(upstream_status), response.data["detail"])
+
+        self.assertFalse(Household.objects.exists())
+
+    def test_provider_timeout_is_classified_by_the_client(self):
+        self.fetch.side_effect = fetch_nhm_addresses
+        private_error = "Timeout containing private request data"
+        with (
+            patch.dict(os.environ, {"NHM_USERNAME": "test", "NHM_PASSWORD": "test"}),
+            patch(
+                "care_tn.nhm_households.requests.post",
+                side_effect=requests.Timeout(private_error),
+            ) as post,
+        ):
+            response = self.client.post(
+                self.url, {"ration_shop_code": "TEST-01"}, format="json"
+            )
+
+        post.assert_called_once()
+        self.assertEqual(response.status_code, status.HTTP_502_BAD_GATEWAY)
+        self.assertEqual(response.data["code"], "nhm_timeout")
+        self.assertNotIn(private_error, str(response.data))
 
     def test_import_bypasses_request_wide_database_transaction(self):
         view = resolve(self.url).func

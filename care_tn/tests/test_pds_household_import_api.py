@@ -25,6 +25,7 @@ from care_tn.pds_households import (
     PDSMember,
 )
 from care_tn.pds_views import PDSLookupThrottle
+from care_tn.provider_errors import ProviderFailure
 
 AADHAAR = "222222222222"
 CARD_NUMBER = "SYNTHETIC-CARD-01"
@@ -184,6 +185,36 @@ class PDSHouseholdImportAPITests(APITestCase):
         failure = self.lookup()
         self.assertEqual(failure.status_code, status.HTTP_502_BAD_GATEWAY)
         self.assertNotIn(AADHAAR, str(failure.data))
+
+    def test_lookup_reports_upstream_http_status_without_private_details(self):
+        self.fetch.side_effect = PDSLookupError(
+            f"Private upstream detail {AADHAAR}",
+            failure=ProviderFailure.HTTP_STATUS,
+            upstream_status=403,
+        )
+
+        response = self.lookup()
+
+        self.assertEqual(response.status_code, status.HTTP_502_BAD_GATEWAY)
+        self.assertEqual(response.data["code"], "pds_http_status")
+        self.assertIn("403", response.data["detail"])
+        self.assertNotIn(AADHAAR, str(response.data))
+
+    def test_lookup_reports_missing_configuration_before_fetch(self):
+        with patch.dict(os.environ, {"PDS_IDENTITY_KEY": ""}):
+            response = self.lookup()
+
+        self.assertEqual(response.status_code, status.HTTP_503_SERVICE_UNAVAILABLE)
+        self.assertEqual(response.data["code"], "pds_configuration")
+        self.fetch.assert_not_called()
+
+    def test_lookup_reports_preview_cache_failure(self):
+        with patch("care_tn.pds_import.cache.add", return_value=False):
+            response = self.lookup()
+
+        self.assertEqual(response.status_code, status.HTTP_503_SERVICE_UNAVAILABLE)
+        self.assertEqual(response.data["code"], "pds_preview_cache")
+        self.assertNotIn(AADHAAR, str(response.data))
 
     def test_lookup_is_rate_limited_across_organizations(self):
         allowed_lookups = PDSLookupThrottle().num_requests

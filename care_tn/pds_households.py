@@ -10,6 +10,8 @@ import jwt
 import requests
 import sentry_sdk
 
+from care_tn.provider_errors import ProviderError, ProviderFailure, connection_failure
+
 PDS_BASE_URL = "https://makkalsevai.tn.gov.in/sfdb/dataservices"
 PDS_GENDERS = {"F": "female", "M": "male", "T": "transgender"}
 MASKED_AADHAAR = re.compile(r"[Xx*]{4}[ -]?[Xx*]{4}[ -]?([0-9]{4})")
@@ -21,7 +23,7 @@ MAX_ADDRESS_LENGTH = 4000
 MAX_RELATIONSHIP_LENGTH = 100
 
 
-class PDSLookupError(Exception):
+class PDSLookupError(ProviderError):
     """A lookup failure safe to report without PDS request or response data."""
 
 
@@ -60,7 +62,7 @@ def fetch_pds_household(aadhaar: str) -> PDSHousehold:
         raise PDSLookupError(message)
 
     username, password = os.getenv("PDS_USERNAME"), os.getenv("PDS_PASSWORD")
-    department = os.getenv("PDS_DEPARTMENT", "rcs")
+    department = os.getenv("PDS_DEPARTMENT", "").strip() or "rcs"
     if not username or not password or not re.fullmatch(r"[A-Za-z0-9_-]+", department):
         message = "PDS credentials or department are not configured."
         raise PDSLookupUnavailable(message)
@@ -78,15 +80,19 @@ def fetch_pds_household(aadhaar: str) -> PDSHousehold:
                 timeout=(5, 30),
                 allow_redirects=False,
             )
-    except (requests.RequestException, UnicodeError):
+    except (requests.RequestException, UnicodeError) as error:
         message = "Could not complete the HTTPS request to PDS."
-        raise PDSLookupError(message) from None
+        raise PDSLookupError(message, failure=connection_failure(error)) from None
 
     if response.status_code == HTTPStatus.NOT_FOUND:
         raise PDSHouseholdNotFound
     if response.status_code != HTTPStatus.OK:
         message = "PDS did not return a successful HTTP response."
-        raise PDSLookupError(message)
+        raise PDSLookupError(
+            message,
+            failure=ProviderFailure.HTTP_STATUS,
+            upstream_status=response.status_code,
+        )
 
     return _normalize_household(_decode_response(response))
 
@@ -96,18 +102,18 @@ def _decode_response(response):
         envelope = response.json()
     except ValueError:
         message = "PDS did not return valid JSON."
-        raise PDSLookupError(message) from None
+        raise PDSLookupError(message, failure=ProviderFailure.RESPONSE) from None
 
     token = envelope.get("data") if isinstance(envelope, dict) else None
     if not isinstance(token, str) or not token.rpartition(".")[2]:
         message = "PDS did not return a JWT in its data field."
-        raise PDSLookupError(message)
+        raise PDSLookupError(message, failure=ProviderFailure.RESPONSE)
 
     signing_key = os.getenv("PDS_JWT_SECRET") or None
     try:
         if jwt.get_unverified_header(token).get("alg") != "HS256":
             message = "PDS returned a JWT with an unexpected algorithm."
-            raise PDSLookupError(message)
+            raise PDSLookupError(message, failure=ProviderFailure.RESPONSE)
         # Without a signing key, PDS supplies the data envelope over verified
         # HTTPS. This token is never used for authentication or authorization.
         return jwt.decode(
@@ -116,9 +122,12 @@ def _decode_response(response):
             algorithms=["HS256"],
             options={"verify_signature": signing_key is not None},
         )
+    except jwt.InvalidSignatureError:
+        message = "PDS returned a JWT whose signature could not be verified."
+        raise PDSLookupError(message, failure=ProviderFailure.SIGNATURE) from None
     except (jwt.PyJWTError, OverflowError, TypeError, ValueError):
-        message = "PDS returned an invalid JWT or signature."
-        raise PDSLookupError(message) from None
+        message = "PDS returned an invalid JWT."
+        raise PDSLookupError(message, failure=ProviderFailure.RESPONSE) from None
 
 
 def _clean_text(value):
@@ -138,7 +147,7 @@ def _required_text(row, field):
     value = _clean_text(row.get(field))
     if not value:
         message = "PDS returned incomplete household data."
-        raise PDSLookupError(message)
+        raise PDSLookupError(message, failure=ProviderFailure.RESPONSE)
     return value
 
 
@@ -155,14 +164,14 @@ def _normalize_household(payload):
         or not isinstance(result.get("Data"), list)
     ):
         message = "PDS did not return a successful household result."
-        raise PDSLookupError(message)
+        raise PDSLookupError(message, failure=ProviderFailure.RESPONSE)
 
     rows = result["Data"]
     if not rows:
         raise PDSHouseholdNotFound
     if len(rows) > MAX_MEMBERS or any(not isinstance(row, dict) for row in rows):
         message = "PDS returned invalid household members."
-        raise PDSLookupError(message)
+        raise PDSLookupError(message, failure=ProviderFailure.RESPONSE)
 
     fields = ("RationCardNo", "district_name", "taluk_name", "village_name", "pincode")
     first = tuple(_required_text(rows[0], field) for field in fields)
@@ -173,12 +182,12 @@ def _normalize_household(payload):
             != shared
         ):
             message = "PDS returned members with inconsistent household details."
-            raise PDSLookupError(message)
+            raise PDSLookupError(message, failure=ProviderFailure.RESPONSE)
 
     card_number, district, taluk, village, pincode = first
     if PINCODE.fullmatch(pincode) is None:
         message = "PDS returned invalid household geography."
-        raise PDSLookupError(message)
+        raise PDSLookupError(message, failure=ProviderFailure.RESPONSE)
 
     addresses = [
         _clean_text(row.get("addressInEnglish"))
@@ -188,7 +197,7 @@ def _normalize_household(payload):
     address = next((value for value in addresses if value), None)
     if address is None or len(address) > MAX_ADDRESS_LENGTH:
         message = "PDS did not return a usable household address."
-        raise PDSLookupError(message)
+        raise PDSLookupError(message, failure=ProviderFailure.RESPONSE)
 
     return PDSHousehold(
         card_number=card_number,

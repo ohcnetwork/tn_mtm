@@ -15,6 +15,7 @@ from care_tn.pds_households import (
     PDSLookupUnavailable,
     fetch_pds_household,
 )
+from care_tn.provider_errors import ProviderFailure
 
 AADHAAR = "234500000000"
 USERNAME = "synthetic-username"
@@ -145,13 +146,21 @@ class PDSHouseholdTests(TestCase):
             os.environ, {"PDS_DEPARTMENT": "nhm", "PDS_JWT_SECRET": SIGNING_KEY}
         ):
             self.set_response(self.result(self.row()), key=OTHER_SIGNING_KEY)
-            with self.assertRaises(PDSLookupError):
+            with self.assertRaises(PDSLookupError) as raised:
                 fetch_pds_household(AADHAAR)
+            self.assertEqual(raised.exception.failure, ProviderFailure.SIGNATURE)
             self.set_response(self.result(self.row()))
 
             self.assertEqual(fetch_pds_household(AADHAAR).address, ADDRESS)
 
         self.assertIn("/nhm/getPdsDataForRCS/", self.get.call_args.args[0])
+
+    def test_blank_department_uses_the_default(self):
+        self.set_response(self.result(self.row()))
+        with patch.dict(os.environ, {"PDS_DEPARTMENT": ""}):
+            self.assertEqual(fetch_pds_household(AADHAAR).address, ADDRESS)
+
+        self.assertIn("/rcs/getPdsDataForRCS/", self.get.call_args.args[0])
 
     def test_requires_hs256_even_without_a_signing_key(self):
         self.set_response(self.result(self.row()), algorithm="HS384")
@@ -198,6 +207,7 @@ class PDSHouseholdTests(TestCase):
         )
         with self.assertRaises(PDSLookupError) as raised:
             fetch_pds_household(AADHAAR)
+        self.assertEqual(raised.exception.failure, ProviderFailure.TIMEOUT)
         self.assertNotIn(AADHAAR, str(raised.exception))
         self.assertNotIn(PASSWORD, str(raised.exception))
 

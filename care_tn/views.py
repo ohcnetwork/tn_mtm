@@ -30,6 +30,7 @@ from care_tn.nhm_households import (
     save_nhm_households,
 )
 from care_tn.permissions import HouseholdPermissions
+from care_tn.provider_errors import HouseholdProviderUnavailable
 from care_tn.serializers import (
     HouseholdPatientSerializer,
     HouseholdSerializer,
@@ -114,7 +115,11 @@ class NHMHouseholdImportView(HouseholdOrganizationAccess, APIView):
                     ration_shop_code,
                     actor=request.user,
                 )
-        except NHMImportError:
+        except NHMImportError as error:
+            if error.failure is not None:
+                raise HouseholdProviderUnavailable(
+                    "NHM", error.failure, upstream_status=error.upstream_status
+                ) from None
             raise NHMHouseholdImportUnavailable from None
 
         return Response(
