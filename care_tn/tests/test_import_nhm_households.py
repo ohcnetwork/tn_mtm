@@ -6,11 +6,11 @@ from uuid import uuid4
 
 import jwt
 import requests
-from care.emr.models.organization import Organization
 from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.test import TestCase
 
+from care.emr.models.organization import Organization
 from care_tn.models import Household
 
 NHM_URL = "https://makkalsevai.tn.gov.in/sfdb/dataservices/NHM/nhm-api/getList"
@@ -170,6 +170,26 @@ class ImportNHMHouseholdsTests(TestCase):
         self.assertEqual(self.post.call_count, 2)
         self.assertFalse(Household.objects.exists())
 
+    def test_import_accepts_a_response_wrapped_in_result(self):
+        addresses = [f"{number} Synthetic Road" for number in range(1, 1088)]
+        self.set_response({"Result": self.success(*addresses)})
+
+        output = self.run_import("--dry-run")
+
+        self.assertIn("Fetched 1,087 addresses. Would create 1,087 households.", output)
+        self.assertFalse(Household.objects.exists())
+
+        self.set_response({"Result": self.success(*addresses[:2])})
+
+        self.run_import()
+
+        self.assertCountEqual(
+            Household.objects.filter(organization=self.organization).values_list(
+                "address", flat=True
+            ),
+            addresses[:2],
+        )
+
     def test_configured_signing_key_is_used_without_unsigned_fallback(self):
         with patch.dict(os.environ, {"NHM_JWT_SECRET": SIGNING_KEY}):
             self.set_response(self.success(ADDRESS), signing_key=OTHER_SIGNING_KEY)
@@ -198,6 +218,8 @@ class ImportNHMHouseholdsTests(TestCase):
     def test_invalid_or_incomplete_provider_payload_cannot_write_partial_import(self):
         invalid_payloads = (
             {"Result": {"message": "Success", "status": True}},
+            {"Result": self.success(ADDRESS) | {"status": False}},
+            {"Result": self.success(ADDRESS) | {"totalRecordCount": 2}},
             self.success(ADDRESS) | {"status": False},
             self.success(ADDRESS) | {"statusCode": 500},
             self.success(ADDRESS) | {"totalRecordCount": 2},

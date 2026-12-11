@@ -141,6 +141,43 @@ class PDSHouseholdTests(TestCase):
         self.assertIsNone(member.relationship)
         self.assertIsNone(member.source_reference)
 
+    def test_accepts_integer_ration_card_and_null_pincodes_for_the_entire_family(self):
+        ration_card_number = 123456789
+        self.set_response(
+            self.result(
+                *(
+                    self.row(
+                        RationCardNo=ration_card_number,
+                        pincode=None,
+                        name_in_english=f"Synthetic Member {number}",
+                        AadharNumber=f"XXXX-XXXX-{number:04d}",
+                    )
+                    for number in range(1, 4)
+                )
+            )
+        )
+
+        household = fetch_pds_household(AADHAAR)
+
+        self.assertEqual(household.card_number, str(ration_card_number))
+        self.assertEqual(household.address, ADDRESS)
+        self.assertIsNone(household.pincode)
+        self.assertEqual(len(household.members), 3)
+
+    def test_compares_numeric_and_string_ration_cards_and_pincodes(self):
+        self.set_response(
+            self.result(
+                self.row(RationCardNo=123456789, pincode=""),
+                self.row(RationCardNo="123456789", pincode=600001),
+                self.row(RationCardNo=123456789, pincode="600001"),
+            )
+        )
+
+        household = fetch_pds_household(AADHAAR)
+
+        self.assertEqual(household.card_number, "123456789")
+        self.assertEqual(household.pincode, "600001")
+
     def test_configured_signing_key_and_department(self):
         with patch.dict(
             os.environ, {"PDS_DEPARTMENT": "nhm", "PDS_JWT_SECRET": SIGNING_KEY}
@@ -184,8 +221,12 @@ class PDSHouseholdTests(TestCase):
             self.result(self.row(addressInEnglish="-" * 4001)),
             self.result(*[self.row()] * 101),
             self.result(self.row(RationCardNo="")),
+            self.result(self.row(RationCardNo=True)),
+            self.result(self.row(RationCardNo=0)),
             self.result(self.row(village_name="")),
             self.result(self.row(pincode="bad")),
+            self.result(self.row(pincode=12345)),
+            self.result(self.row(pincode=600001), self.row(pincode="600002")),
             self.result(self.row(), self.row(RationCardNo="000000000002")),
             self.result(self.row(), self.row(district_name="Other District")),
         )

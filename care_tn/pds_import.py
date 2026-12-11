@@ -125,7 +125,7 @@ def create_pds_preview(organization, user, *, aadhaar, household_id=None):
         "household_id": household_id,
         "family_key": family_key,
         "member_keys": member_keys,
-        # Preserve the cached preview format during rolling deployments.
+        # Keep the area layout so previously cached previews remain readable.
         "area": (
             canonical(family.district),
             canonical(family.taluk),
@@ -306,6 +306,7 @@ def save_pds_preview(organization, user, preview, data):
     updates = {
         key: data[key] for key in ("address", "latitude", "longitude") if key in data
     }
+    pincode = preview["area"][-1]
 
     with PatientCreateLock(), transaction.atomic():
         organization = get_object_or_404(
@@ -335,6 +336,6 @@ def save_pds_preview(organization, user, preview, data):
             user,
             preview["member_keys"],
             members,
-            int(preview["area"][-1]),
+            int(pincode) if pincode is not None else None,
         )
         return household

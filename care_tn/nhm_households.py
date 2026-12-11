@@ -117,6 +117,15 @@ def fetch_nhm_addresses(ration_shop_code, *, district_id, taluk_id, village_id):
 
 
 def validate_address_response(data):
+    # NHM can wrap the status and household list in an outer Result object.
+    if (
+        isinstance(data, dict)
+        and "status" not in data
+        and "statusCode" not in data
+        and isinstance(data.get("Result"), dict)
+    ):
+        data = data["Result"]
+
     if (
         not isinstance(data, dict)
         or data.get("status") is not True

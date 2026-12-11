@@ -52,7 +52,7 @@ class PDSHousehold:
     district: str
     taluk: str
     village: str
-    pincode: str
+    pincode: str | None
     members: tuple[PDSMember, ...]
 
 
@@ -155,6 +155,34 @@ def _comparable_text(value):
     return " ".join(normalize("NFKC", value).casefold().split())
 
 
+def _household_identity(row):
+    card_number = row.get("RationCardNo")
+    if type(card_number) is int and card_number > 0:
+        card_number = str(card_number)
+    else:
+        card_number = _required_text(row, "RationCardNo")
+    return (
+        card_number,
+        _required_text(row, "district_name"),
+        _required_text(row, "taluk_name"),
+        _required_text(row, "village_name"),
+    )
+
+
+def _pincode(row):
+    value = row.get("pincode")
+    if type(value) is int:
+        value = str(value)
+    if isinstance(value, str):
+        value = value.strip()
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str) or PINCODE.fullmatch(value) is None:
+        message = "PDS returned an invalid household PIN code."
+        raise PDSLookupError(message, failure=ProviderFailure.RESPONSE)
+    return value
+
+
 def _normalize_household(payload):
     result = payload.get("Result")
     if (
@@ -173,20 +201,18 @@ def _normalize_household(payload):
         message = "PDS returned invalid household members."
         raise PDSLookupError(message, failure=ProviderFailure.RESPONSE)
 
-    fields = ("RationCardNo", "district_name", "taluk_name", "village_name", "pincode")
-    first = tuple(_required_text(rows[0], field) for field in fields)
+    first = _household_identity(rows[0])
     shared = tuple(map(_comparable_text, first))
     for row in rows[1:]:
-        if (
-            tuple(_comparable_text(_required_text(row, field)) for field in fields)
-            != shared
-        ):
+        if tuple(map(_comparable_text, _household_identity(row))) != shared:
             message = "PDS returned members with inconsistent household details."
             raise PDSLookupError(message, failure=ProviderFailure.RESPONSE)
 
-    card_number, district, taluk, village, pincode = first
-    if PINCODE.fullmatch(pincode) is None:
-        message = "PDS returned invalid household geography."
+    card_number, district, taluk, village = first
+    pincodes = {_pincode(row) for row in rows}
+    pincodes.discard(None)
+    if len(pincodes) > 1:
+        message = "PDS returned members with inconsistent household PIN codes."
         raise PDSLookupError(message, failure=ProviderFailure.RESPONSE)
 
     addresses = [
@@ -205,7 +231,7 @@ def _normalize_household(payload):
         district=district,
         taluk=taluk,
         village=village,
-        pincode=pincode,
+        pincode=next(iter(pincodes), None),
         members=tuple(_normalize_member(row) for row in rows),
     )
 

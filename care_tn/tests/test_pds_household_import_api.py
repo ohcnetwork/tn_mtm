@@ -330,6 +330,22 @@ class PDSHouseholdImportAPITests(APITestCase):
             {member.name: member.relationship for member in self.family.members},
         )
 
+    def test_confirmation_without_pincode_reuses_the_imported_household(self):
+        self.fetch.return_value = replace(self.family, pincode=None)
+
+        original = self.apply(self.preview_token())
+        self.assertEqual(original.status_code, status.HTTP_200_OK, original.data)
+        household = Household.objects.get(external_id=original.data["id"])
+        self.assertEqual(
+            list(household.patients.values_list("pincode", flat=True)), [None, None]
+        )
+
+        repeat = self.apply(self.preview_token())
+        self.assertEqual(repeat.status_code, status.HTTP_200_OK, repeat.data)
+        self.assertEqual(repeat.data["id"], original.data["id"])
+        self.assertEqual(Household.objects.count(), 1)
+        self.assertEqual(Patient.objects.count(), 2)
+
     def test_staff_can_fill_missing_registration_fields_before_confirmation(self):
         self.fetch.return_value = replace(
             self.family,
