@@ -15,12 +15,7 @@ from django.views.decorators.debug import sensitive_variables
 from pydantic import TypeAdapter
 from pydantic import ValidationError as PydanticValidationError
 from rest_framework import status
-from rest_framework.exceptions import (
-    APIException,
-    NotFound,
-    PermissionDenied,
-    ValidationError,
-)
+from rest_framework.exceptions import APIException, ValidationError
 
 from care.emr.locks.billing import PatientCreateLock
 from care.emr.models.organization import Organization
@@ -37,8 +32,6 @@ from care_tn.serializers import HouseholdSerializer
 PREVIEW_TTL = 600
 MIN_IDENTITY_KEY_LENGTH = 32
 MAX_PHONE_LENGTH = 14
-AREA_FIELDS = ("district", "taluk", "village", "pincode")
-NO_MATCH = "No PDS household was found for this Aadhaar in the selected area."
 PHONE_NUMBER = TypeAdapter(PhoneNumber)
 
 
@@ -61,29 +54,6 @@ class PDSImportConflict(APIException):
 
 def canonical(value):
     return " ".join(normalize("NFKC", value).casefold().split())
-
-
-def get_pds_areas(organization):
-    try:
-        configured = json.loads(os.getenv("PDS_ORGANIZATION_AREAS", "{}"))
-        entries = configured[str(organization.external_id)]
-        if not isinstance(entries, list):
-            raise TypeError
-        areas = set()
-        for entry in entries:
-            if not isinstance(entry, dict):
-                raise TypeError
-            values = tuple(entry[field] for field in AREA_FIELDS)
-            if not all(isinstance(value, str) and value.strip() for value in values):
-                raise TypeError
-            if not re.fullmatch(r"[1-9][0-9]{5}", values[-1].strip()):
-                raise ValueError
-            areas.add(tuple(canonical(value) for value in values))
-    except (KeyError, TypeError, ValueError):
-        areas = set()
-    if organization.org_type != "govt" or not areas:
-        raise PermissionDenied("Aadhaar lookup is unavailable for this organization.")
-    return areas
 
 
 def normalize_phone(value):
@@ -113,7 +83,6 @@ def preview_key(token):
 
 @sensitive_variables("aadhaar", "family", "members", "stored", "secret")
 def create_pds_preview(organization, user, *, aadhaar, household_id=None):
-    areas = get_pds_areas(organization)
     secret = os.getenv("PDS_IDENTITY_KEY", "")
     if len(secret) < MIN_IDENTITY_KEY_LENGTH:
         raise PDSImportUnavailable
@@ -123,10 +92,6 @@ def create_pds_preview(organization, user, *, aadhaar, household_id=None):
         )
 
     family = fetch_pds_household(aadhaar)
-    area = tuple(canonical(getattr(family, field)) for field in AREA_FIELDS)
-    if area not in areas:
-        raise NotFound(NO_MATCH)
-
     family_key = source_key("family", canonical(family.card_number), secret)
     member_keys = [
         source_key(
@@ -164,7 +129,13 @@ def create_pds_preview(organization, user, *, aadhaar, household_id=None):
         "household_id": household_id,
         "family_key": family_key,
         "member_keys": member_keys,
-        "area": area,
+        # Preserve the cached preview format during rolling deployments.
+        "area": (
+            canonical(family.district),
+            canonical(family.taluk),
+            canonical(family.village),
+            family.pincode,
+        ),
         "address": family.address,
         "members": members,
     }
@@ -174,7 +145,6 @@ def create_pds_preview(organization, user, *, aadhaar, household_id=None):
 
 
 def load_pds_preview(token, organization, user):
-    areas = get_pds_areas(organization)
     preview = cache.get(preview_key(token))
     if (
         preview is None
@@ -182,8 +152,6 @@ def load_pds_preview(token, organization, user):
         or preview["organization_id"] != organization.pk
     ):
         raise PDSPreviewExpired
-    if preview["area"] not in areas:
-        raise PermissionDenied("Aadhaar lookup is unavailable for this organization.")
     return preview
 
 

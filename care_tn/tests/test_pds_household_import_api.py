@@ -1,4 +1,3 @@
-import json
 import os
 from dataclasses import replace
 from datetime import date
@@ -45,8 +44,11 @@ class PDSHouseholdImportAPITests(APITestCase):
         cls.sibling = Organization.objects.create(
             name="Other village", org_type="govt", parent=cls.parent
         )
-        cls.unmapped = Organization.objects.create(
-            name="Unmapped village", org_type="govt", parent=cls.parent
+        cls.unrelated = Organization.objects.create(
+            name="Unrelated district", org_type="govt"
+        )
+        cls.nongovernment = Organization.objects.create(
+            name="Demo team", org_type="team"
         )
         cls.staff = User.objects.create_user(username="pds-household-staff")
         cls.admin = User.objects.create_user(
@@ -55,9 +57,9 @@ class PDSHouseholdImportAPITests(APITestCase):
         cls.family = PDSHousehold(
             card_number=CARD_NUMBER,
             address="12 Example Street",
-            district="Demo District",
-            taluk="Demo Taluk",
-            village="Demo Village",
+            district="Registered District",
+            taluk="Registered Taluk",
+            village="Registered Village",
             pincode="600001",
             members=(
                 PDSMember(
@@ -80,24 +82,10 @@ class PDSHouseholdImportAPITests(APITestCase):
         )
 
     def setUp(self):
-        area = {
-            "district": "demo district",
-            "taluk": "Demo Taluk",
-            "village": "Demo Village",
-            "pincode": "600001",
-        }
         self.enterContext(
             patch.dict(
                 os.environ,
-                {
-                    "PDS_ORGANIZATION_AREAS": json.dumps(
-                        {
-                            str(self.organization.external_id): [area],
-                            str(self.sibling.external_id): [area],
-                        }
-                    ),
-                    "PDS_IDENTITY_KEY": "synthetic-identity-key-for-tests-123456789",
-                },
+                {"PDS_IDENTITY_KEY": "synthetic-identity-key-for-tests-123456789"},
             )
         )
         self.fetch = self.enterContext(
@@ -164,10 +152,16 @@ class PDSHouseholdImportAPITests(APITestCase):
         self.fetch.assert_not_called()
 
         self.grant(LOOKUP_HOUSEHOLD)
+        self.assertEqual(
+            self.lookup(organization=self.unrelated).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+        self.fetch.assert_not_called()
+
         self.preview_token()
         self.fetch.assert_called_once_with(AADHAAR)
 
-    def test_lookup_rejects_invalid_aadhaar_and_unmapped_organization(self):
+    def test_lookup_rejects_invalid_aadhaar_and_non_government_organization(self):
         for aadhaar in ("", "123456789012", "\uff12" * 12, "23456789012"):
             with self.subTest(aadhaar=aadhaar):
                 self.assertEqual(
@@ -175,19 +169,16 @@ class PDSHouseholdImportAPITests(APITestCase):
                     status.HTTP_400_BAD_REQUEST,
                 )
         self.assertEqual(
-            self.lookup(organization=self.unmapped).status_code,
+            self.lookup(organization=self.nongovernment).status_code,
             status.HTTP_403_FORBIDDEN,
         )
         self.fetch.assert_not_called()
 
-    def test_lookup_hides_out_of_area_match_and_sanitizes_provider_errors(self):
-        self.fetch.return_value = replace(self.family, pincode="600002")
-        out_of_area = self.lookup()
+    def test_lookup_sanitizes_provider_errors(self):
         self.fetch.side_effect = PDSHouseholdNotFound()
         not_found = self.lookup()
-        self.assertEqual(out_of_area.status_code, status.HTTP_404_NOT_FOUND)
         self.assertEqual(not_found.status_code, status.HTTP_404_NOT_FOUND)
-        self.assertEqual(out_of_area.data, not_found.data)
+        self.assertNotIn(AADHAAR, str(not_found.data))
 
         self.fetch.side_effect = PDSLookupError(f"Private upstream detail {AADHAAR}")
         failure = self.lookup()
@@ -242,10 +233,18 @@ class PDSHouseholdImportAPITests(APITestCase):
             self.apply(token, organization=self.sibling).status_code,
             status.HTTP_410_GONE,
         )
+        self.assertEqual(
+            self.apply(token, organization=self.nongovernment).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
 
         self.grant(MANAGE_HOUSEHOLDS, LOOKUP_HOUSEHOLD, CREATE_PATIENTS, LIST_PATIENTS)
         self.client.force_authenticate(self.staff)
         self.assertEqual(self.apply(token).status_code, status.HTTP_410_GONE)
+        self.assertEqual(
+            self.apply(self.preview_token(), organization=self.unrelated).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
         self.assertFalse(Household.objects.exists())
         self.assertFalse(Patient.objects.exists())
 
@@ -279,6 +278,7 @@ class PDSHouseholdImportAPITests(APITestCase):
             self.assertEqual(patient.date_of_birth, member.date_of_birth)
             self.assertEqual(patient.gender, member.gender)
             self.assertEqual(patient.geo_organization_id, self.organization.pk)
+            self.assertEqual(patient.pincode, int(self.family.pincode))
             self.assertEqual(patient.phone_number, "+919876543210")
             self.assertEqual(patient.created_by_id, self.staff.pk)
             self.assertNotIn(AADHAAR, str(patient.meta))
@@ -359,6 +359,14 @@ class PDSHouseholdImportAPITests(APITestCase):
         )
         self.assertEqual(conflict.status_code, status.HTTP_409_CONFLICT, conflict.data)
         self.assertFalse(other.patients.exists())
+
+    def test_lookup_cannot_target_an_existing_household_in_another_organization(self):
+        target = Household.objects.create(
+            organization=self.sibling, address="Other organization address"
+        )
+        response = self.lookup(household_id=str(target.external_id))
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+        self.fetch.assert_not_called()
 
     def test_confirmation_rolls_back_all_writes_if_the_second_patient_save_fails(self):
         token = self.preview_token()

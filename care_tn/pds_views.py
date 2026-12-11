@@ -16,7 +16,6 @@ from care_tn.pds_households import (
     PDSLookupUnavailable,
 )
 from care_tn.pds_import import (
-    NO_MATCH,
     PDSImportUnavailable,
     create_pds_preview,
     load_pds_preview,
@@ -42,6 +41,10 @@ class PDSHouseholdView(HouseholdOrganizationAccess, APIView):
 
     def permissions_controller(self, request):
         super().permissions_controller(request)
+        if self.organization.org_type != "govt":
+            raise PermissionDenied(
+                "Aadhaar lookup is unavailable for this organization."
+            )
         organization_ids = [self.organization.pk, *self.organization.parent_cache]
         handler = AuthorizationHandler()
         required = (
@@ -88,7 +91,7 @@ class PDSHouseholdLookupView(PDSHouseholdView):
                 self.organization, request.user, **serializer.validated_data
             )
         except PDSHouseholdNotFound:
-            raise NotFound(NO_MATCH) from None
+            raise NotFound("No PDS household was found for this Aadhaar.") from None
         except PDSLookupUnavailable:
             raise PDSImportUnavailable from None
         except PDSLookupError:

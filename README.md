@@ -69,7 +69,7 @@ Merge the plug entry with any existing `ADDITIONAL_PLUGS` entries. For a deploym
 | --- | --- |
 | `can_view_tn_households` | List and view households and their visible patients |
 | `can_manage_tn_households` | View, create, edit and delete households, and add or remove patients |
-| `can_lookup_tn_households_by_aadhaar` | Look up and import a PDS household in a configured organization |
+| `can_lookup_tn_households_by_aadhaar` | Look up and import a PDS household from a government organization where staff have the required role permissions |
 
 The upgrade grants household viewing to all active existing roles, including custom roles. `sync_permissions_roles` keeps the grant on built-in roles. Assign roles in the household's organization or one of its ancestors. Grant household management and Aadhaar lookup to the custom roles responsible for those tasks. Aadhaar imports also require Care's `can_list_patients` and `can_create_patient` in the same organization scope.
 
@@ -177,15 +177,8 @@ Set the following in the Care API environment, then run `python manage.py migrat
 | `PDS_DEPARTMENT` | Department code issued for those credentials. Defaults to `rcs`. |
 | `PDS_JWT_SECRET` | HS256 signing key if the provider supplies it. Otherwise the service verifies the HTTPS connection and decodes the JWT as a data envelope. |
 | `PDS_IDENTITY_KEY` | A stable, randomly generated secret of at least 32 characters, shared by API instances. It keys the source identifiers used to recognize repeat imports. |
-| `PDS_ORGANIZATION_AREAS` | JSON mapping exact Care government-organization UUIDs to permitted PDS areas. Use the names and PIN codes returned by PDS. |
 
-```json
-{
-  "363ecf4e-69fd-4f74-966d-441d3d729b48": [
-    {"district": "Example", "taluk": "Example", "village": "Example", "pincode": "600001"}
-  ]
-}
-```
+Care checks staff permissions on the selected government organization. A lookup can return a household from any area covered by the provider credentials. Confirmation saves the household in the selected Care organization.
 
 `POST lookup-aadhaar/` accepts a string `aadhaar` and optionally `household_id`. It looks up the whole family and returns a 10-minute preview token tied to the staff user and organization. `POST import-aadhaar/` accepts the `token`, optional `address` and coordinate pair, and optional `phone_number` for a shared contact. Missing member details can be supplied in `member_details` with a zero-based `index` and the required `gender`, `date_of_birth` or `phone_number`. Confirmation saves the household and membership in one transaction.
 

@@ -19,7 +19,7 @@ class HouseholdPermissions(Enum):
     )
     can_lookup_tn_households_by_aadhaar = Permission(
         "Can Look Up Tamil Nadu Households by Aadhaar",
-        "Look up and import PDS households in configured organizations",
+        "Look up and import PDS households in assigned government organizations",
         PermissionContext.ORGANIZATION,
         [],
     )
