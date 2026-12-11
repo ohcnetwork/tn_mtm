@@ -1,9 +1,10 @@
 from decimal import Decimal
 
-from care.emr.models.patient import Patient
 from django.db import transaction
 from rest_framework import serializers
 
+from care.emr.models.patient import Patient
+from care.emr.resources.patient.spec import GenderChoices
 from care_tn.models import (
     HOUSEHOLD_TAG_MAX_LENGTH,
     Household,
@@ -85,10 +86,11 @@ class HouseholdSerializer(serializers.ModelSerializer):
 
 class HouseholdPatientSerializer(serializers.ModelSerializer):
     id = serializers.UUIDField(source="external_id", read_only=True)
+    relationship = serializers.CharField(read_only=True, allow_null=True)
 
     class Meta:
         model = Patient
-        fields = ("id", "name", "gender", "year_of_birth")
+        fields = ("id", "name", "gender", "year_of_birth", "relationship")
         read_only_fields = fields
 
 
@@ -105,3 +107,67 @@ class NHMHouseholdImportResultSerializer(serializers.Serializer):
     created = serializers.IntegerField(min_value=0)
     skipped = serializers.IntegerField(min_value=0)
     dry_run = serializers.BooleanField()
+
+
+class PDSHouseholdLookupRequestSerializer(serializers.Serializer):
+    aadhaar = serializers.RegexField(
+        r"\A[2-9][0-9]{11}\Z",
+        max_length=12,
+        write_only=True,
+        error_messages={"invalid": "Enter a valid 12-digit Aadhaar number."},
+    )
+    household_id = serializers.UUIDField(required=False)
+
+    def validate_aadhaar(self, value):
+        if not isinstance(self.initial_data.get("aadhaar"), str):
+            message = "Enter Aadhaar as a 12-digit string."
+            raise serializers.ValidationError(message)
+        return value
+
+
+class PDSMemberPreviewSerializer(serializers.Serializer):
+    name = serializers.CharField()
+    gender = serializers.CharField(allow_null=True)
+    date_of_birth = serializers.DateField(allow_null=True)
+    phone_number = serializers.CharField(allow_blank=True)
+    relationship = serializers.CharField(allow_blank=True)
+
+
+class PDSHouseholdPreviewSerializer(serializers.Serializer):
+    token = serializers.UUIDField()
+    address = serializers.CharField()
+    members = PDSMemberPreviewSerializer(many=True)
+
+
+class PDSMemberDetailsSerializer(serializers.Serializer):
+    index = serializers.IntegerField(min_value=0)
+    gender = serializers.ChoiceField(
+        choices=[gender.value for gender in GenderChoices], required=False
+    )
+    date_of_birth = serializers.DateField(required=False)
+    phone_number = serializers.CharField(max_length=30, required=False)
+
+
+class PDSHouseholdImportRequestSerializer(HouseholdSerializer):
+    token = serializers.UUIDField()
+    address = serializers.CharField(required=False, max_length=4000)
+    phone_number = serializers.CharField(max_length=30, required=False)
+    member_details = PDSMemberDetailsSerializer(
+        many=True, max_length=100, required=False
+    )
+
+    class Meta(HouseholdSerializer.Meta):
+        fields = (
+            "token",
+            "address",
+            "latitude",
+            "longitude",
+            "phone_number",
+            "member_details",
+        )
+
+    def validate(self, attrs):
+        if ("latitude" in attrs) != ("longitude" in attrs):
+            message = "Supply latitude and longitude together."
+            raise serializers.ValidationError(message)
+        return super().validate(attrs)

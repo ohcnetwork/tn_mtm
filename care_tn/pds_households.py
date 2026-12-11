@@ -1,0 +1,240 @@
+import os
+import re
+from dataclasses import dataclass
+from datetime import date, datetime
+from http import HTTPStatus
+from unicodedata import normalize
+from zoneinfo import ZoneInfo
+
+import jwt
+import requests
+import sentry_sdk
+
+PDS_BASE_URL = "https://makkalsevai.tn.gov.in/sfdb/dataservices"
+PDS_GENDERS = {"F": "female", "M": "male", "T": "transgender"}
+MASKED_AADHAAR = re.compile(r"[Xx*]{4}[ -]?[Xx*]{4}[ -]?([0-9]{4})")
+INDIAN_MOBILE = re.compile(r"(?:\+91|91)?([6-9][0-9]{9})")
+PINCODE = re.compile(r"[1-9][0-9]{5}")
+MIN_BIRTH_YEAR = 1900
+MAX_MEMBERS = 100
+MAX_ADDRESS_LENGTH = 4000
+MAX_RELATIONSHIP_LENGTH = 100
+
+
+class PDSLookupError(Exception):
+    """A lookup failure safe to report without PDS request or response data."""
+
+
+class PDSHouseholdNotFound(PDSLookupError):  # noqa: N818
+    """PDS had no household for the supplied Aadhaar."""
+
+
+class PDSLookupUnavailable(PDSLookupError):  # noqa: N818
+    """The PDS integration has not been configured."""
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class PDSMember:
+    name: str
+    gender: str | None
+    date_of_birth: date | None
+    phone_number: str | None
+    relationship: str | None
+    source_reference: str | None
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class PDSHousehold:
+    card_number: str
+    address: str
+    district: str
+    taluk: str
+    village: str
+    pincode: str
+    members: tuple[PDSMember, ...]
+
+
+def fetch_pds_household(aadhaar: str) -> PDSHousehold:
+    if not isinstance(aadhaar, str) or re.fullmatch(r"[0-9]{12}", aadhaar) is None:
+        message = "PDS requires a 12-digit Aadhaar number."
+        raise PDSLookupError(message)
+
+    username, password = os.getenv("PDS_USERNAME"), os.getenv("PDS_PASSWORD")
+    department = os.getenv("PDS_DEPARTMENT", "rcs")
+    if not username or not password or not re.fullmatch(r"[A-Za-z0-9_-]+", department):
+        message = "PDS credentials or department are not configured."
+        raise PDSLookupUnavailable(message)
+
+    try:
+        # The provider requires Aadhaar in its URL. Keep outgoing HTTP spans
+        # out of the request transaction and discard its breadcrumbs.
+        with sentry_sdk.isolation_scope() as scope:
+            scope.span = None
+            sentry_sdk.get_current_scope().span = None
+            response = requests.get(
+                f"{PDS_BASE_URL}/{department}/getPdsDataForRCS/{aadhaar}",
+                auth=(username, password),
+                headers={"Accept": "application/json", "Cache-Control": "no-store"},
+                timeout=(5, 30),
+                allow_redirects=False,
+            )
+    except (requests.RequestException, UnicodeError):
+        message = "Could not complete the HTTPS request to PDS."
+        raise PDSLookupError(message) from None
+
+    if response.status_code == HTTPStatus.NOT_FOUND:
+        raise PDSHouseholdNotFound
+    if response.status_code != HTTPStatus.OK:
+        message = "PDS did not return a successful HTTP response."
+        raise PDSLookupError(message)
+
+    return _normalize_household(_decode_response(response))
+
+
+def _decode_response(response):
+    try:
+        envelope = response.json()
+    except ValueError:
+        message = "PDS did not return valid JSON."
+        raise PDSLookupError(message) from None
+
+    token = envelope.get("data") if isinstance(envelope, dict) else None
+    if not isinstance(token, str) or not token.rpartition(".")[2]:
+        message = "PDS did not return a JWT in its data field."
+        raise PDSLookupError(message)
+
+    signing_key = os.getenv("PDS_JWT_SECRET") or None
+    try:
+        if jwt.get_unverified_header(token).get("alg") != "HS256":
+            message = "PDS returned a JWT with an unexpected algorithm."
+            raise PDSLookupError(message)
+        # Without a signing key, PDS supplies the data envelope over verified
+        # HTTPS. This token is never used for authentication or authorization.
+        return jwt.decode(
+            token,
+            key=signing_key or "",
+            algorithms=["HS256"],
+            options={"verify_signature": signing_key is not None},
+        )
+    except (jwt.PyJWTError, OverflowError, TypeError, ValueError):
+        message = "PDS returned an invalid JWT or signature."
+        raise PDSLookupError(message) from None
+
+
+def _clean_text(value):
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    if not value or "\x00" in value:
+        return None
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    return value
+
+
+def _required_text(row, field):
+    value = _clean_text(row.get(field))
+    if not value:
+        message = "PDS returned incomplete household data."
+        raise PDSLookupError(message)
+    return value
+
+
+def _comparable_text(value):
+    return " ".join(normalize("NFKC", value).casefold().split())
+
+
+def _normalize_household(payload):
+    result = payload.get("Result")
+    if (
+        not isinstance(result, dict)
+        or result.get("Status") is not True
+        or result.get("statusCode") != HTTPStatus.OK
+        or not isinstance(result.get("Data"), list)
+    ):
+        message = "PDS did not return a successful household result."
+        raise PDSLookupError(message)
+
+    rows = result["Data"]
+    if not rows:
+        raise PDSHouseholdNotFound
+    if len(rows) > MAX_MEMBERS or any(not isinstance(row, dict) for row in rows):
+        message = "PDS returned invalid household members."
+        raise PDSLookupError(message)
+
+    fields = ("RationCardNo", "district_name", "taluk_name", "village_name", "pincode")
+    first = tuple(_required_text(rows[0], field) for field in fields)
+    shared = tuple(map(_comparable_text, first))
+    for row in rows[1:]:
+        if (
+            tuple(_comparable_text(_required_text(row, field)) for field in fields)
+            != shared
+        ):
+            message = "PDS returned members with inconsistent household details."
+            raise PDSLookupError(message)
+
+    card_number, district, taluk, village, pincode = first
+    if PINCODE.fullmatch(pincode) is None:
+        message = "PDS returned invalid household geography."
+        raise PDSLookupError(message)
+
+    addresses = [
+        _clean_text(row.get("addressInEnglish"))
+        or _clean_text(row.get("addressInTamil"))
+        for row in rows
+    ]
+    address = next((value for value in addresses if value), None)
+    if address is None or len(address) > MAX_ADDRESS_LENGTH:
+        message = "PDS did not return a usable household address."
+        raise PDSLookupError(message)
+
+    return PDSHousehold(
+        card_number=card_number,
+        address=address,
+        district=district,
+        taluk=taluk,
+        village=village,
+        pincode=pincode,
+        members=tuple(_normalize_member(row) for row in rows),
+    )
+
+
+def _normalize_member(row):
+    name = _clean_text(row.get("name_in_english")) or _required_text(
+        row, "name_in_tamil"
+    )
+    sex = _clean_text(row.get("sex"))
+    phone = _clean_text(row.get("mobileNumber")) or ""
+    mobile = INDIAN_MOBILE.fullmatch(re.sub(r"[ -]", "", phone))
+    masked_aadhaar = MASKED_AADHAAR.fullmatch(
+        _clean_text(row.get("AadharNumber")) or ""
+    )
+    relationship = _clean_text(row.get("FamilyRelationship"))
+    if relationship and len(relationship) > MAX_RELATIONSHIP_LENGTH:
+        relationship = None
+    return PDSMember(
+        name=name,
+        gender=PDS_GENDERS.get(sex.upper()) if sex else None,
+        date_of_birth=_parse_date_of_birth(row.get("dob")),
+        phone_number=f"+91{mobile[1]}" if mobile else None,
+        relationship=relationship,
+        source_reference=masked_aadhaar[1] if masked_aadhaar else None,
+    )
+
+
+def _parse_date_of_birth(value):
+    value = _clean_text(value)
+    if value is None or re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value) is None:
+        return None
+    try:
+        parsed = date.fromisoformat(value)
+    except ValueError:
+        return None
+    if (
+        parsed.year < MIN_BIRTH_YEAR
+        or parsed > datetime.now(ZoneInfo("Asia/Kolkata")).date()
+    ):
+        return None
+    return parsed

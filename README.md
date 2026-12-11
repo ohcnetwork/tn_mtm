@@ -69,8 +69,9 @@ Merge the plug entry with any existing `ADDITIONAL_PLUGS` entries. For a deploym
 | --- | --- |
 | `can_view_tn_households` | List and view households and their visible patients |
 | `can_manage_tn_households` | View, create, edit and delete households, and add or remove patients |
+| `can_lookup_tn_households_by_aadhaar` | Look up and import a PDS household in a configured organization |
 
-After running `sync_permissions_roles`, grant the appropriate permission to a Care role and assign the role in the household's organization or one of its ancestors. The plug creates no default grants to existing roles. Care superusers retain their usual access.
+The upgrade grants household viewing to all active existing roles, including custom roles. `sync_permissions_roles` keeps the grant on built-in roles. Assign roles in the household's organization or one of its ancestors. Grant household management and Aadhaar lookup to the custom roles responsible for those tasks. Aadhaar imports also require Care's `can_list_patients` and `can_create_patient` in the same organization scope.
 
 The patient list and membership operations also apply Care's patient list visibility. A patient can be added if their geographic organization or a current explicit organization assignment is in the household's organization or a descendant. The patient list applies that same affiliation check each time it is read. A patient may be linked to more than one household.
 
@@ -89,8 +90,10 @@ All paths are relative to `/api/care_tn/organizations/{organization_id}/househol
 | PUT | `{household_id}/patients/{patient_id}/` | Add a member → 204 |
 | DELETE | `{household_id}/patients/{patient_id}/` | Remove a visible member → 204 |
 | POST | `import-nhm/` | Preview or apply an NHM address import |
+| POST | `lookup-aadhaar/` | Preview a PDS household using one member's Aadhaar |
+| POST | `import-aadhaar/` | Save the reviewed PDS household and its members together |
 
-The list endpoints accept `limit` and `offset` and return `{"count": ..., "results": [...]}`. Household records contain `id`, `organization`, `address`, `tags`, `latitude` and `longitude`. Patient summaries contain `id`, `name`, `gender` and `year_of_birth`.
+The list endpoints accept `limit` and `offset` and return `{"count": ..., "results": [...]}`. Household records contain `id`, `organization`, `address`, `tags`, `latitude` and `longitude`. Patient summaries contain `id`, `name`, `gender`, `year_of_birth` and the PDS `relationship` when available.
 
 Membership writes take no request body and can be retried. Adding a patient who is unavailable to the caller returns 404. Removing an absent or invisible member returns 204.
 
@@ -161,6 +164,32 @@ In the local Compose workspace, pass exported credentials to the backend command
 If NHM supplies its HS256 signing key, set `NHM_JWT_SECRET` in the command environment. For Compose, also pass `-e NHM_JWT_SECRET`. With only the username and password, the command relies on HTTPS server certificate verification for the origin and integrity of the response and decodes the JWT as a data envelope. The command validates the documented household list and rejects an invalid response before it writes households.
 
 NHM supplies addresses without household IDs. The importer deduplicates imported addresses within an organization by Unicode, case, and whitespace normalization. It preserves the original spelling, treats an address changed by NHM as a new record, and leaves existing household records and patient memberships intact. A repeated address can represent more than one actual household. The command reports counts and keeps credentials, tokens, and addresses out of its output.
+
+## Import one household from PDS with Aadhaar
+
+In **MTM survey**, start a new household or open an existing one and choose **Find household by Aadhaar**. Enter the Aadhaar number of any family member, review the address and member list, and confirm. Supply any missing date of birth, gender, or contact number required for Care registration. An existing household keeps its address unless staff choose to replace it. Existing Care records linked to the household can be reused on an exact name, date-of-birth and phone match. Repeat imports reuse the family and known members.
+
+Set the following in the Care API environment, then run `python manage.py migrate` and `python manage.py sync_permissions_roles`.
+
+| Setting | Value |
+| --- | --- |
+| `PDS_USERNAME`, `PDS_PASSWORD` | Credentials issued for the SFDB PDS endpoint |
+| `PDS_DEPARTMENT` | Department code issued for those credentials. Defaults to `rcs`. |
+| `PDS_JWT_SECRET` | HS256 signing key if the provider supplies it. Otherwise the service verifies the HTTPS connection and decodes the JWT as a data envelope. |
+| `PDS_IDENTITY_KEY` | A stable, randomly generated secret of at least 32 characters, shared by API instances. It keys the source identifiers used to recognize repeat imports. |
+| `PDS_ORGANIZATION_AREAS` | JSON mapping exact Care government-organization UUIDs to permitted PDS areas. Use the names and PIN codes returned by PDS. |
+
+```json
+{
+  "363ecf4e-69fd-4f74-966d-441d3d729b48": [
+    {"district": "Example", "taluk": "Example", "village": "Example", "pincode": "600001"}
+  ]
+}
+```
+
+`POST lookup-aadhaar/` accepts a string `aadhaar` and optionally `household_id`. It looks up the whole family and returns a 10-minute preview token tied to the staff user and organization. `POST import-aadhaar/` accepts the `token`, optional `address` and coordinate pair, and optional `phone_number` for a shared contact. Missing member details can be supplied in `member_details` with a zero-based `index` and the required `gender`, `date_of_birth` or `phone_number`. Confirmation saves the household and membership in one transaction.
+
+Care sends the Aadhaar in the lookup request body, then forwards it in the URL path required by PDS. Keep URL logging for the PDS path disabled on outbound proxies. The raw Aadhaar, provider response and ration-card number are excluded from Care's stored records and API responses. Only the normalized preview goes into the shared API cache for the token lifetime.
 
 ## Tests
 

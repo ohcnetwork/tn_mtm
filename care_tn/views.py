@@ -1,9 +1,5 @@
-from care.emr.models.organization import Organization
-from care.emr.models.patient import Patient, PatientOrganization
-from care.security.authorization import AuthorizationController, AuthorizationHandler
-from care.utils.pagination.care_pagination import CareLimitOffsetPagination
 from django.db import transaction
-from django.db.models import Exists, OuterRef, Q
+from django.db.models import OuterRef, Subquery
 from django.shortcuts import get_object_or_404
 from django.utils.functional import cached_property
 from drf_spectacular.utils import OpenApiParameter, extend_schema, extend_schema_view
@@ -16,7 +12,16 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework.viewsets import ModelViewSet
 
-from care_tn.models import Household, normalize_household_tag
+from care.emr.models.organization import Organization
+from care.emr.models.patient import Patient
+from care.security.authorization import AuthorizationController, AuthorizationHandler
+from care.utils.pagination.care_pagination import CareLimitOffsetPagination
+from care_tn.models import (
+    Household,
+    PDSHouseholdMember,
+    normalize_household_tag,
+    patients_in_organization,
+)
 from care_tn.nhm_households import (
     NHMImportError,
     configured_nhm_shop,
@@ -206,27 +211,26 @@ class HouseholdViewSet(HouseholdOrganizationAccess, ModelViewSet):
         )
 
     def organization_patients(self, patients):
-        organization_id = self.organization.pk
-        assignments = PatientOrganization.objects.filter(
-            patient_id=OuterRef("pk"),
-            organization__deleted=False,
-        ).filter(
-            Q(organization_id=organization_id)
-            | Q(organization__parent_cache__contains=[organization_id])
-        )
-        geographic_membership = Q(geo_organization__deleted=False) & (
-            Q(geo_organization_id=organization_id)
-            | Q(geo_organization__parent_cache__contains=[organization_id])
-        )
-        return patients.filter(geographic_membership | Exists(assignments))
+        return patients_in_organization(patients, self.organization.pk)
 
     @extend_schema(responses=HouseholdPatientSerializer(many=True))
     @action(detail=True, methods=["get"])
     def patients(self, request, *args, **kwargs):
         household = self.get_object()
-        patients = self.filter_visible_patients(
-            self.organization_patients(household.patients.all())
-        ).order_by("name", "pk")
+        relationship = (
+            PDSHouseholdMember.objects.filter(
+                household=household, patient_id=OuterRef("pk")
+            )
+            .order_by("pk")
+            .values("relationship")[:1]
+        )
+        patients = (
+            self.filter_visible_patients(
+                self.organization_patients(household.patients.all())
+            )
+            .annotate(relationship=Subquery(relationship))
+            .order_by("name", "pk")
+        )
         page = self.paginate_queryset(patients)
         if page is not None:
             return self.get_paginated_response(
