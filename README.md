@@ -69,9 +69,9 @@ Merge the plug entry with any existing `ADDITIONAL_PLUGS` entries. For a deploym
 | --- | --- |
 | `can_view_tn_households` | List and view households and their visible patients |
 | `can_manage_tn_households` | View, create, edit and delete households, and add or remove patients |
-| `can_lookup_tn_households_by_aadhaar` | Look up and import a PDS household from a government organization where staff have the required role permissions |
+| `can_lookup_tn_households_by_aadhaar` | Look up and import a PDS household by Aadhaar or ration card in a government organization |
 
-The upgrade grants household viewing to all active existing roles, including custom roles. `sync_permissions_roles` keeps the grant on built-in roles and grants household management and Aadhaar lookup to **Administrator**. Care already grants this role `can_list_patients` and `can_create_patient`, which Aadhaar imports also require. Assign roles in the household's organization or one of its ancestors. Grant these permissions to custom roles responsible for the same tasks.
+The upgrade grants household viewing to all active existing roles, including custom roles. `sync_permissions_roles` keeps the grant on built-in roles and grants household management and PDS lookup to **Administrator**. Care already grants this role `can_list_patients` and `can_create_patient`, which PDS imports also require. Assign roles in the household's organization or one of its ancestors. Grant these permissions to custom roles responsible for the same tasks.
 
 The patient list and membership operations also apply Care's patient list visibility. A patient can be added if their geographic organization or a current explicit organization assignment is in the household's organization or a descendant. The patient list applies that same affiliation check each time it is read. A patient may be linked to more than one household.
 
@@ -97,9 +97,12 @@ All paths are relative to `/api/care_tn/organizations/{organization_id}/househol
 | DELETE | `{household_id}/patients/{patient_id}/` | Remove a visible member → 204 |
 | POST | `import-nhm/` | Preview or apply an NHM address import |
 | POST | `lookup-aadhaar/` | Preview a PDS household using one member's Aadhaar |
-| POST | `import-aadhaar/` | Save the reviewed PDS household and its members together |
+| POST | `lookup-ration-card/` | Preview a PDS household using its 12-digit ration card number |
+| POST | `import-pds/` | Save the reviewed PDS household and its members together (`import-aadhaar/` also remains available) |
 
 The list endpoints accept `limit` and `offset` and return `{"count": ..., "results": [...]}`. Household records contain `id`, `organization`, `address`, `tags`, `latitude` and `longitude`. Patient summaries contain `id`, `name`, `gender`, `year_of_birth` and the PDS `relationship` when available.
+
+The household list also accepts `address` for case-insensitive address search and `visit_status` with `not_visited`, `not_verified`, or `verified`. Search and status filters apply before pagination within the selected organization. Households with both visit tags count as verified in lists and stats.
 
 Membership writes take no request body and can be retried. Adding a patient who is unavailable to the caller returns 404. Removing an absent or invisible member returns 204.
 
@@ -171,9 +174,9 @@ If NHM supplies its HS256 signing key, set `NHM_JWT_SECRET` in the command envir
 
 NHM supplies addresses without household IDs. The importer deduplicates imported addresses within an organization by Unicode, case, and whitespace normalization. It preserves the original spelling, treats an address changed by NHM as a new record, and leaves existing household records and patient memberships intact. A repeated address can represent more than one actual household. The command reports counts and keeps credentials, tokens, and addresses out of its output.
 
-## Import one household from PDS with Aadhaar
+## Import one household from PDS
 
-In **MTM survey**, start a new household or open an existing one and choose **Find household by Aadhaar**. Enter the Aadhaar number of any family member, review the address and member list, and confirm. Supply any missing date of birth, gender, or contact number required for Care registration. An existing household keeps its address unless staff choose to replace it. Existing Care records linked to the household can be reused on an exact name, date-of-birth and phone match. Repeat imports reuse the family and known members.
+In **MTM survey**, start a new household or open an existing one. Enter a 12-digit ration card number or the Aadhaar of any family member, review the address and member list, and confirm. Supply any missing date of birth, gender, or contact number required for Care registration. An existing household keeps its address unless staff choose to replace it. Both lookup methods identify the family by the card number returned by PDS. When the lookup methods supply different member identifiers, an unambiguous exact name, date-of-birth and phone match can reuse a Care record linked to that household.
 
 Set the following in the Care API environment, then run `python manage.py migrate` and `python manage.py sync_permissions_roles`.
 
@@ -183,16 +186,19 @@ Set the following in the Care API environment, then run `python manage.py migrat
 | `PDS_DEPARTMENT` | Department code issued for those credentials. Defaults to `rcs`. |
 | `PDS_JWT_SECRET` | HS256 signing key if the provider supplies it. Otherwise the service verifies the HTTPS connection and decodes the JWT as a data envelope. |
 | `PDS_IDENTITY_KEY` | A stable, randomly generated secret of at least 32 characters, shared by API instances. It keys the source identifiers used to recognize repeat imports. |
+| `PDS_RATION_CARD_DEPARTMENT` | Optional department override for the ration-card endpoint. Defaults to `nhm`. |
+| `PDS_RATION_CARD_USERNAME`, `PDS_RATION_CARD_PASSWORD` | Optional pair for ration-card access. When unset, Care uses `PDS_USERNAME` and `PDS_PASSWORD`. |
+| `PDS_RATION_CARD_JWT_SECRET` | Optional signing key override for the ration-card endpoint. Defaults to `PDS_JWT_SECRET` if configured. |
 
 Care checks staff permissions on the selected government organization. A lookup can return a household from any area covered by the provider credentials. Confirmation saves the household in the selected Care organization.
 
-`POST lookup-aadhaar/` accepts a string `aadhaar` and optionally `household_id`. It looks up the whole family and returns a 10-minute preview token tied to the staff user and organization. `POST import-aadhaar/` accepts the `token`, optional `address` and coordinate pair, and optional `phone_number` for a shared contact. Missing member details can be supplied in `member_details` with a zero-based `index` and the required `gender`, `date_of_birth` or `phone_number`. Confirmation saves the household and membership in one transaction.
+`POST lookup-aadhaar/` accepts a string `aadhaar`. `POST lookup-ration-card/` accepts a string `ration_card_number`. Both accept an optional `household_id` and return a whole-family preview with a 10-minute token tied to the staff user and organization. `POST import-pds/` accepts the `token`, optional `address` and coordinate pair, and optional `phone_number` for a shared contact. Missing member details can be supplied in `member_details` with a zero-based `index` and the required `gender`, `date_of_birth` or `phone_number`. Confirmation saves the household and membership in one transaction.
 
-Care sends the Aadhaar in the lookup request body, then forwards it in the URL path required by PDS. Keep URL logging for the PDS path disabled on outbound proxies. The raw Aadhaar, provider response and ration-card number are excluded from Care's stored records and API responses. Only the normalized preview goes into the shared API cache for the token lifetime.
+The lookup identifier travels in the request body to Care, then in the URL path required by PDS over HTTPS. Ration-card lookups use the SFDB `/pdsdata/` endpoint on port `8443`. Keep URL logging for the PDS paths disabled on outbound proxies. The raw Aadhaar, provider response and ration-card number are excluded from Care's stored records and API responses. Only the normalized preview goes into the shared API cache for the token lifetime.
 
 ### Troubleshoot provider failures
 
-NHM ration-shop import and PDS Aadhaar lookup call separate endpoints on the same SFDB host. For a `502` from Care, check the response `detail` and `code`, or search the API logs for `Household provider failure`. The diagnostic distinguishes network, TLS, timeout, upstream HTTP status, response format and signature failures. For a `503`, check the specified Care API configuration or the preview cache. The diagnostic reports the failure category and upstream HTTP status where available. For NHM, the dry-run command above can also be run inside the deployed API container to check its network and configuration.
+NHM ration-shop import and the two PDS lookup methods call separate endpoints on the same SFDB host. For a `502` from Care, check the response `detail` and `code`, or search the API logs for `Household provider failure`. The diagnostic distinguishes network, TLS, timeout, upstream HTTP status, response format and signature failures. For a `503`, check the specified Care API configuration or the preview cache. The diagnostic reports the failure category and upstream HTTP status where available. For NHM, the dry-run command above can also be run inside the deployed API container to check its network and configuration.
 
 ## Tests
 
