@@ -17,6 +17,7 @@ from care.emr.models.patient import Patient
 from care.security.authorization import AuthorizationController, AuthorizationHandler
 from care.utils.pagination.care_pagination import CareLimitOffsetPagination
 from care_tn.household_stats import household_stats, organizations_with_household_access
+from care_tn.household_status import filter_by_visit_status
 from care_tn.models import (
     Household,
     PDSHouseholdMember,
@@ -33,6 +34,7 @@ from care_tn.nhm_households import (
 from care_tn.permissions import HouseholdPermissions
 from care_tn.provider_errors import HouseholdProviderUnavailable
 from care_tn.serializers import (
+    HouseholdListFilterSerializer,
     HouseholdPatientSerializer,
     HouseholdSerializer,
     HouseholdStatsRequestSerializer,
@@ -166,9 +168,10 @@ class HouseholdPagination(CareLimitOffsetPagination):
 @extend_schema_view(
     list=extend_schema(
         parameters=[
+            HouseholdListFilterSerializer,
             OpenApiParameter(
                 "tag", str, description="Match a complete tag label, ignoring case."
-            )
+            ),
         ],
         responses=HouseholdSerializer(many=True),
     ),
@@ -197,6 +200,12 @@ class HouseholdViewSet(HouseholdOrganizationAccess, ModelViewSet):
             organization=self.organization
         ).select_related("organization")
         if self.action == "list":
+            filters = HouseholdListFilterSerializer(data=self.request.query_params)
+            filters.is_valid(raise_exception=True)
+            if address := filters.validated_data.get("address"):
+                households = households.filter(address__icontains=address)
+            if visit_status := filters.validated_data.get("visit_status"):
+                households = filter_by_visit_status(households, visit_status)
             tag = normalize_household_tag(self.request.query_params.get("tag", ""))
             if tag:
                 households = households.filter(
@@ -248,7 +257,8 @@ class HouseholdViewSet(HouseholdOrganizationAccess, ModelViewSet):
             PDSHouseholdMember.objects.filter(
                 household=household, patient_id=OuterRef("pk")
             )
-            .order_by("pk")
+            .exclude(relationship="")
+            .order_by("-pk")
             .values("relationship")[:1]
         )
         patients = (

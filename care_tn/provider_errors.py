@@ -51,10 +51,12 @@ class HouseholdProviderUnavailable(APIException):
         failure: ProviderFailure,
         *,
         upstream_status: int | None = None,
+        settings_prefix: str | None = None,
     ) -> None:
         if failure in (ProviderFailure.CONFIGURATION, ProviderFailure.PREVIEW_CACHE):
             self.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
 
+        prefix = settings_prefix or provider
         detail = {
             ProviderFailure.CONFIGURATION: f"Check {provider}_USERNAME and {provider}_PASSWORD in the Care API environment.",
             ProviderFailure.CONNECTION: f"The Care API could not connect to {provider}.",
@@ -62,11 +64,13 @@ class HouseholdProviderUnavailable(APIException):
             ProviderFailure.TLS: f"The Care API could not establish a TLS connection to {provider}.",
             ProviderFailure.HTTP_STATUS: f"{provider} returned HTTP {upstream_status} to the Care API.",
             ProviderFailure.RESPONSE: f"Care could not read the household response from {provider}.",
-            ProviderFailure.SIGNATURE: f"Care could not verify the {provider} response signature. Check {provider}_JWT_SECRET.",
+            ProviderFailure.SIGNATURE: f"Care could not verify the {provider} response signature. Check {prefix}_JWT_SECRET.",
             ProviderFailure.PREVIEW_CACHE: "Care could not save the household preview. Check the Care API cache.",
         }[failure]
         if failure == ProviderFailure.CONFIGURATION and provider == "PDS":
-            detail += " Also check PDS_DEPARTMENT and PDS_IDENTITY_KEY."
+            detail += f" Also check {prefix}_DEPARTMENT and PDS_IDENTITY_KEY."
+            if settings_prefix is not None:
+                detail += f" Check {prefix}_USERNAME and {prefix}_PASSWORD if overriding the PDS credentials."
         if failure == ProviderFailure.HTTP_STATUS and upstream_status in (
             HTTPStatus.UNAUTHORIZED,
             HTTPStatus.FORBIDDEN,

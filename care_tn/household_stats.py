@@ -1,12 +1,10 @@
-from django.db.models import Count, Exists, OuterRef, Q
+from django.db.models import Count, Q
 
 from care.emr.models.organization import Organization, OrganizationUser
 from care.security.authorization import AuthorizationHandler
-from care_tn.models import Household, normalize_household_tag
+from care_tn.household_status import VERIFIED, VISITED_NOT_VERIFIED, visit_tag_matches
+from care_tn.models import Household
 from care_tn.permissions import HouseholdPermissions
-
-VERIFIED = normalize_household_tag("Address verified")
-VISITED_NOT_VERIFIED = normalize_household_tag("Visited, not verified")
 
 
 def organizations_with_household_access(user, organization_ids):
@@ -61,10 +59,6 @@ def household_stats(organizations):
         .order_by()
         .values("pk")
     )
-    visit_tags = Household.tags.through.objects.filter(
-        household_id=OuterRef("pk"),
-        householdtag__organization_id=OuterRef("organization_id"),
-    )
     # Aggregate each owning organization once even if several requested areas
     # overlap. EXISTS avoids duplicating households that have multiple tags.
     per_owner = (
@@ -73,22 +67,10 @@ def household_stats(organizations):
         .values_list("organization_id", "organization__parent_cache")
         .annotate(
             total=Count("pk"),
-            verified=Count(
-                "pk",
-                filter=Exists(
-                    visit_tags.filter(householdtag__normalized_name=VERIFIED)
-                ),
-            ),
+            verified=Count("pk", filter=visit_tag_matches(VERIFIED)),
             visited=Count(
                 "pk",
-                filter=Exists(
-                    visit_tags.filter(
-                        householdtag__normalized_name__in=(
-                            VERIFIED,
-                            VISITED_NOT_VERIFIED,
-                        )
-                    )
-                ),
+                filter=visit_tag_matches(VERIFIED, VISITED_NOT_VERIFIED),
             ),
         )
     )

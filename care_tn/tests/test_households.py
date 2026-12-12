@@ -1,5 +1,10 @@
 from uuid import uuid4
 
+from django.urls import Resolver404, resolve
+from rest_framework import status
+from rest_framework.test import APITestCase
+from rest_framework_simplejwt.tokens import AccessToken
+
 from care.emr.models.organization import Organization, OrganizationUser
 from care.emr.models.patient import Patient, PatientOrganization
 from care.emr.resources.role.spec import RoleCreateSpec
@@ -8,12 +13,7 @@ from care.security.permissions.base import PermissionController
 from care.security.permissions.patient import PatientPermissions
 from care.security.roles.role import RoleContext
 from care.users.models import User
-from django.urls import Resolver404, resolve
-from rest_framework import status
-from rest_framework.test import APITestCase
-from rest_framework_simplejwt.tokens import AccessToken
-
-from care_tn.models import Household
+from care_tn.models import Household, HouseholdTag, normalize_household_tag
 
 VIEW_HOUSEHOLDS = "can_view_tn_households"
 MANAGE_HOUSEHOLDS = "can_manage_tn_households"
@@ -85,8 +85,8 @@ class HouseholdAPITests(APITestCase):
     def membership_url(self, patient=None):
         return f"{self.patients_url()}{(patient or self.patient).external_id}/"
 
-    def assert_list(self, url, *expected):
-        response = self.client.get(url)
+    def assert_list(self, url, *expected, query=None):
+        response = self.client.get(url, query)
         self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
         self.assertEqual(response.data["count"], len(expected))
         self.assertEqual(
@@ -129,6 +129,90 @@ class HouseholdAPITests(APITestCase):
             self.client.get(self.household_url(organization=self.sibling)).status_code,
             status.HTTP_404_NOT_FOUND,
         )
+
+    def test_address_filter_is_trimmed_and_paginated_within_the_owning_organization(
+        self,
+    ):
+        self.grant(self.organization, VIEW_HOUSEHOLDS)
+        latest = Household.objects.create(
+            organization=self.organization, address="27 Example Road"
+        )
+        Household.objects.create(organization=self.organization, address="8 High Road")
+        child = Organization.objects.create(
+            name="Child ward", org_type="govt", parent=self.organization
+        )
+        Household.objects.create(organization=child, address="9 Example Road")
+
+        first_page = self.client.get(
+            self.collection_url(), {"address": "  eXaMpLe  ", "limit": 1}
+        )
+        self.assertEqual(first_page.status_code, status.HTTP_200_OK, first_page.data)
+        self.assertEqual(first_page.data["count"], 2)
+        self.assertEqual(
+            [item["id"] for item in first_page.data["results"]],
+            [str(latest.external_id)],
+        )
+
+        second_page = self.client.get(
+            self.collection_url(), {"address": "Example", "limit": 1, "offset": 1}
+        )
+        self.assertEqual(second_page.status_code, status.HTTP_200_OK, second_page.data)
+        self.assertEqual(second_page.data["count"], 2)
+        self.assertEqual(
+            [item["id"] for item in second_page.data["results"]],
+            [str(self.household.external_id)],
+        )
+        self.assertEqual(
+            self.client.get(
+                self.collection_url(self.sibling), {"address": "Example"}
+            ).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+
+    def test_visit_status_filter_prefers_verified_and_combines_with_address_and_tag(
+        self,
+    ):
+        self.grant(self.organization, VIEW_HOUSEHOLDS)
+        verified = Household.objects.create(
+            organization=self.organization, address="3 Example Street"
+        )
+        visited = Household.objects.create(
+            organization=self.organization, address="4 Example Street"
+        )
+        topical = Household.objects.create(
+            organization=self.organization, address="5 High Road"
+        )
+        verified_tag, visited_tag, priority_tag = [
+            HouseholdTag.objects.create(
+                organization=self.organization,
+                name=label,
+                normalized_name=normalize_household_tag(label),
+            )
+            for label in ("ADDRESS VERIFIED", "Visited, not verified", "Priority")
+        ]
+        verified.tags.add(verified_tag, visited_tag, priority_tag)
+        visited.tags.add(visited_tag)
+        topical.tags.add(verified_tag, priority_tag)
+        self.household.tags.add(priority_tag)
+
+        url = self.collection_url()
+        self.assert_list(url, topical, verified, query={"visit_status": "verified"})
+        self.assert_list(url, visited, query={"visit_status": "not_verified"})
+        self.assert_list(url, self.household, query={"visit_status": "not_visited"})
+        self.assert_list(url, visited, verified, query={"tag": "visited, not verified"})
+        self.assert_list(
+            url,
+            verified,
+            query={"address": "example", "tag": "priority", "visit_status": "verified"},
+        )
+
+    def test_household_list_rejects_invalid_visit_status_and_overlong_address(self):
+        self.grant(self.organization, VIEW_HOUSEHOLDS)
+        for field, value in (("address", "x" * 121), ("visit_status", "unknown")):
+            with self.subTest(field=field):
+                response = self.client.get(self.collection_url(), {field: value})
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertIn(field, response.data)
 
     def test_patient_permissions_do_not_grant_household_access(self):
         self.grant(self.parent, LIST_PATIENTS)

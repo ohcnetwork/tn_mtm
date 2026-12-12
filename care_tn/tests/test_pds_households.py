@@ -14,6 +14,7 @@ from care_tn.pds_households import (
     PDSLookupError,
     PDSLookupUnavailable,
     fetch_pds_household,
+    fetch_pds_household_by_ration_card,
 )
 from care_tn.provider_errors import ProviderFailure
 
@@ -24,6 +25,7 @@ SIGNING_KEY = "synthetic-test-signing-key-for-pds"
 OTHER_SIGNING_KEY = "another-synthetic-test-signing-key-for-pds"
 ADDRESS = "1 Synthetic Road"
 CARD_NUMBER = "000000000001"
+CARD_LOOKUP = "000000000002"
 
 
 class PDSHouseholdTests(TestCase):
@@ -35,6 +37,10 @@ class PDSHouseholdTests(TestCase):
                     "PDS_USERNAME": USERNAME,
                     "PDS_PASSWORD": PASSWORD,
                     "PDS_JWT_SECRET": "",
+                    "PDS_RATION_CARD_DEPARTMENT": "",
+                    "PDS_RATION_CARD_USERNAME": "",
+                    "PDS_RATION_CARD_PASSWORD": "",
+                    "PDS_RATION_CARD_JWT_SECRET": "",
                 },
             )
         )
@@ -61,6 +67,26 @@ class PDSHouseholdTests(TestCase):
     @staticmethod
     def result(*rows):
         return {"Result": {"Status": True, "statusCode": 200, "Data": list(rows)}}
+
+    @staticmethod
+    def ration_card_row(**overrides):
+        return {
+            "pdsNewNumber": CARD_NUMBER,
+            "nameEng": "Synthetic Member",
+            "nameTam": "சோதனை",
+            "sex": "F",
+            "addressL1": ADDRESS,
+            "addressL2": "Synthetic Nagar",
+            "addressL3": "",
+            "districtName": "Synthetic District",
+            "talukName": "Synthetic Taluk",
+            "villageName": "Synthetic Village",
+            "pincode": "600001",
+            "mobileNumber": "9000000001",
+            "dob": "2010-02-03",
+            "relation": "Daughter",
+            "aadharNumber": "XXXX-XXXX-0001",
+        } | overrides
 
     def set_response(
         self, payload, *, status_code=200, key=SIGNING_KEY, algorithm="HS256"
@@ -288,3 +314,103 @@ class PDSHouseholdTests(TestCase):
         ):
             fetch_pds_household(AADHAAR)
         self.get.assert_not_called()
+
+    def test_ration_card_lookup_uses_the_nhm_route_and_normalizes_all_rows(self):
+        self.set_response(
+            self.result(
+                self.ration_card_row(),
+                self.ration_card_row(
+                    nameEng=None,
+                    sex="M",
+                    relation="Family Head",
+                    aadharNumber=AADHAAR,
+                    pincode=None,
+                ),
+            ),
+        )
+
+        household = fetch_pds_household_by_ration_card(CARD_LOOKUP)
+
+        self.get.assert_called_once_with(
+            f"https://makkalsevai.tn.gov.in:8443/sfdb/dataservices/nhm/pdsdata/{CARD_LOOKUP}",
+            auth=(USERNAME, PASSWORD),
+            headers={"Accept": "application/json", "Cache-Control": "no-store"},
+            timeout=(5, 30),
+            allow_redirects=False,
+        )
+        self.assertEqual(household.card_number, CARD_NUMBER)
+        self.assertEqual(household.address, f"{ADDRESS}, Synthetic Nagar")
+        self.assertEqual(household.district, "Synthetic District")
+        self.assertEqual(household.taluk, "Synthetic Taluk")
+        self.assertEqual(household.village, "Synthetic Village")
+        self.assertEqual(household.pincode, "600001")
+        member, head = household.members
+        self.assertEqual(member.name, "Synthetic Member")
+        self.assertEqual(member.gender, "female")
+        self.assertEqual(member.date_of_birth, date(2010, 2, 3))
+        self.assertEqual(member.phone_number, "+919000000001")
+        self.assertEqual(member.relationship, "Daughter")
+        self.assertEqual(member.source_reference, "0001")
+        self.assertEqual(head.name, "சோதனை")
+        self.assertEqual(head.relationship, "Family Head")
+        self.assertIsNone(head.source_reference)
+
+    def test_ration_card_lookup_uses_its_credential_and_signing_overrides(self):
+        with patch.dict(
+            os.environ,
+            {
+                "PDS_RATION_CARD_DEPARTMENT": "custom",
+                "PDS_RATION_CARD_USERNAME": "ration-user",
+                "PDS_RATION_CARD_PASSWORD": "ration-password",
+                "PDS_RATION_CARD_JWT_SECRET": OTHER_SIGNING_KEY,
+                "PDS_JWT_SECRET": SIGNING_KEY,
+            },
+        ):
+            self.set_response(self.result(self.ration_card_row()))
+            with self.assertRaises(PDSLookupError) as raised:
+                fetch_pds_household_by_ration_card(CARD_LOOKUP)
+            self.assertEqual(raised.exception.failure, ProviderFailure.SIGNATURE)
+
+            self.set_response(
+                self.result(self.ration_card_row()), key=OTHER_SIGNING_KEY
+            )
+            fetch_pds_household_by_ration_card(CARD_LOOKUP)
+
+        self.assertIn("/custom/pdsdata/", self.get.call_args.args[0])
+        self.assertEqual(
+            self.get.call_args.kwargs["auth"], ("ration-user", "ration-password")
+        )
+
+    def test_ration_card_lookup_rejects_invalid_numbers_and_configuration(self):
+        for value in (
+            int(CARD_LOOKUP),
+            "123/../abc",
+            "12345678901",
+            "\uff10" * 12,
+        ):
+            with self.subTest(value=value), self.assertRaises(PDSLookupError):
+                fetch_pds_household_by_ration_card(value)
+        for environment in (
+            {"PDS_RATION_CARD_USERNAME": "ration-user"},
+            {"PDS_RATION_CARD_PASSWORD": "ration-password"},
+            {"PDS_RATION_CARD_DEPARTMENT": "../nhm"},
+        ):
+            with (
+                patch.dict(os.environ, environment),
+                self.assertRaises(PDSLookupUnavailable),
+            ):
+                fetch_pds_household_by_ration_card(CARD_LOOKUP)
+        self.get.assert_not_called()
+
+    def test_ration_card_lookup_rejects_rows_from_different_families(self):
+        self.set_response(
+            self.result(
+                self.ration_card_row(),
+                self.ration_card_row(pdsNewNumber="000000000003"),
+            ),
+        )
+
+        with self.assertRaises(PDSLookupError) as raised:
+            fetch_pds_household_by_ration_card(CARD_LOOKUP)
+
+        self.assertEqual(raised.exception.failure, ProviderFailure.RESPONSE)

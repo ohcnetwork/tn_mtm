@@ -13,6 +13,8 @@ import sentry_sdk
 from care_tn.provider_errors import ProviderError, ProviderFailure, connection_failure
 
 PDS_BASE_URL = "https://makkalsevai.tn.gov.in/sfdb/dataservices"
+PDS_RATION_CARD_BASE_URL = "https://makkalsevai.tn.gov.in:8443/sfdb/dataservices"
+PDS_NUMBER = re.compile(r"[0-9]{12}")
 PDS_GENDERS = {"F": "female", "M": "male", "T": "transgender"}
 MASKED_AADHAAR = re.compile(r"[Xx*]{4}[ -]?[Xx*]{4}[ -]?([0-9]{4})")
 INDIAN_MOBILE = re.compile(r"(?:\+91|91)?([6-9][0-9]{9})")
@@ -28,7 +30,7 @@ class PDSLookupError(ProviderError):
 
 
 class PDSHouseholdNotFound(PDSLookupError):  # noqa: N818
-    """PDS had no household for the supplied Aadhaar."""
+    """PDS had no household for the supplied identifier."""
 
 
 class PDSLookupUnavailable(PDSLookupError):  # noqa: N818
@@ -57,25 +59,61 @@ class PDSHousehold:
 
 
 def fetch_pds_household(aadhaar: str) -> PDSHousehold:
-    if not isinstance(aadhaar, str) or re.fullmatch(r"[0-9]{12}", aadhaar) is None:
+    if not isinstance(aadhaar, str) or PDS_NUMBER.fullmatch(aadhaar) is None:
         message = "PDS requires a 12-digit Aadhaar number."
         raise PDSLookupError(message)
 
     username, password = os.getenv("PDS_USERNAME"), os.getenv("PDS_PASSWORD")
     department = os.getenv("PDS_DEPARTMENT", "").strip() or "rcs"
+    result = _fetch_payload(
+        PDS_BASE_URL,
+        department,
+        f"getPdsDataForRCS/{aadhaar}",
+        (username, password),
+        os.getenv("PDS_JWT_SECRET") or None,
+    )
+    return _normalize_household(result)
+
+
+def fetch_pds_household_by_ration_card(ration_card_number: str) -> PDSHousehold:
+    if (
+        not isinstance(ration_card_number, str)
+        or PDS_NUMBER.fullmatch(ration_card_number) is None
+    ):
+        message = "PDS requires a 12-digit ration card number."
+        raise PDSLookupError(message)
+
+    username = os.getenv("PDS_RATION_CARD_USERNAME")
+    password = os.getenv("PDS_RATION_CARD_PASSWORD")
+    if not username and not password:
+        username, password = os.getenv("PDS_USERNAME"), os.getenv("PDS_PASSWORD")
+    department = os.getenv("PDS_RATION_CARD_DEPARTMENT", "").strip() or "nhm"
+    signing_key = os.getenv("PDS_RATION_CARD_JWT_SECRET") or os.getenv("PDS_JWT_SECRET")
+    result = _fetch_payload(
+        PDS_RATION_CARD_BASE_URL,
+        department,
+        f"pdsdata/{ration_card_number}",
+        (username, password),
+        signing_key or None,
+    )
+    return _normalize_household(result, ration_card=True)
+
+
+def _fetch_payload(base_url, department, path, auth, signing_key):
+    username, password = auth
     if not username or not password or not re.fullmatch(r"[A-Za-z0-9_-]+", department):
         message = "PDS credentials or department are not configured."
         raise PDSLookupUnavailable(message)
 
     try:
-        # The provider requires Aadhaar in its URL. Keep outgoing HTTP spans
+        # The provider requires the identifier in its URL. Keep outgoing HTTP spans
         # out of the request transaction and discard its breadcrumbs.
         with sentry_sdk.isolation_scope() as scope:
             scope.span = None
             sentry_sdk.get_current_scope().span = None
             response = requests.get(
-                f"{PDS_BASE_URL}/{department}/getPdsDataForRCS/{aadhaar}",
-                auth=(username, password),
+                f"{base_url}/{department}/{path}",
+                auth=auth,
                 headers={"Accept": "application/json", "Cache-Control": "no-store"},
                 timeout=(5, 30),
                 allow_redirects=False,
@@ -94,10 +132,10 @@ def fetch_pds_household(aadhaar: str) -> PDSHousehold:
             upstream_status=response.status_code,
         )
 
-    return _normalize_household(_decode_response(response))
+    return _decode_response(response, signing_key)
 
 
-def _decode_response(response):
+def _decode_response(response, signing_key):
     try:
         envelope = response.json()
     except ValueError:
@@ -109,7 +147,6 @@ def _decode_response(response):
         message = "PDS did not return a JWT in its data field."
         raise PDSLookupError(message, failure=ProviderFailure.RESPONSE)
 
-    signing_key = os.getenv("PDS_JWT_SECRET") or None
     try:
         if jwt.get_unverified_header(token).get("alg") != "HS256":
             message = "PDS returned a JWT with an unexpected algorithm."
@@ -183,7 +220,31 @@ def _pincode(row):
     return value
 
 
-def _normalize_household(payload):
+def _ration_card_row(row):
+    # Use the canonical card number returned for the family. The lookup
+    # identifier may also be a UFC, as shown in the provider documentation.
+    return {
+        "RationCardNo": row.get("pdsNewNumber"),
+        "district_name": row.get("districtName"),
+        "taluk_name": row.get("talukName"),
+        "village_name": row.get("villageName"),
+        "pincode": row.get("pincode"),
+        "addressInEnglish": ", ".join(
+            line
+            for field in ("addressL1", "addressL2", "addressL3")
+            if (line := _clean_text(row.get(field)))
+        ),
+        "name_in_english": row.get("nameEng"),
+        "name_in_tamil": row.get("nameTam"),
+        "sex": row.get("sex"),
+        "dob": row.get("dob"),
+        "mobileNumber": row.get("mobileNumber"),
+        "AadharNumber": row.get("aadharNumber"),
+        "FamilyRelationship": row.get("relation"),
+    }
+
+
+def _normalize_household(payload, *, ration_card=False):
     result = payload.get("Result")
     if (
         not isinstance(result, dict)
@@ -200,6 +261,9 @@ def _normalize_household(payload):
     if len(rows) > MAX_MEMBERS or any(not isinstance(row, dict) for row in rows):
         message = "PDS returned invalid household members."
         raise PDSLookupError(message, failure=ProviderFailure.RESPONSE)
+
+    if ration_card:
+        rows = [_ration_card_row(row) for row in rows]
 
     first = _household_identity(rows[0])
     shared = tuple(map(_comparable_text, first))

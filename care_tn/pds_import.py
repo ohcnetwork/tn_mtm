@@ -26,7 +26,12 @@ from care.emr.resources.patient_identifier.default_expression_evaluator import (
 )
 from care.security.authorization import AuthorizationController
 from care_tn.models import Household, PDSHouseholdMember, patients_in_organization
-from care_tn.pds_households import MIN_BIRTH_YEAR, PDSLookupError, fetch_pds_household
+from care_tn.pds_households import (
+    MIN_BIRTH_YEAR,
+    PDSLookupError,
+    fetch_pds_household,
+    fetch_pds_household_by_ration_card,
+)
 from care_tn.provider_errors import HouseholdProviderUnavailable, ProviderFailure
 from care_tn.serializers import HouseholdSerializer
 
@@ -38,7 +43,7 @@ PHONE_NUMBER = TypeAdapter(PhoneNumber)
 
 class PDSPreviewExpired(APIException):
     status_code = status.HTTP_410_GONE
-    default_detail = "This household preview has expired. Look up the Aadhaar again."
+    default_detail = "This household preview has expired. Look up the household again."
 
 
 class PDSImportConflict(APIException):
@@ -77,8 +82,12 @@ def preview_key(token):
     return f"care_tn:pds-preview:{token}"
 
 
-@sensitive_variables("aadhaar", "family", "members", "stored", "secret")
-def create_pds_preview(organization, user, *, aadhaar, household_id=None):
+@sensitive_variables(
+    "aadhaar", "ration_card_number", "family", "members", "stored", "secret"
+)
+def create_pds_preview(
+    organization, user, *, aadhaar=None, ration_card_number=None, household_id=None
+):
     secret = os.getenv("PDS_IDENTITY_KEY", "")
     if len(secret) < MIN_IDENTITY_KEY_LENGTH:
         raise HouseholdProviderUnavailable("PDS", ProviderFailure.CONFIGURATION)
@@ -87,7 +96,11 @@ def create_pds_preview(organization, user, *, aadhaar, household_id=None):
             Household, organization=organization, external_id=household_id
         )
 
-    family = fetch_pds_household(aadhaar)
+    family = (
+        fetch_pds_household(aadhaar)
+        if aadhaar is not None
+        else fetch_pds_household_by_ration_card(ration_card_number)
+    )
     family_key = source_key("family", canonical(family.card_number), secret)
     member_keys = [
         source_key(
@@ -239,9 +252,15 @@ def save_members(household, organization, user, member_keys, members, pincode):
     )
     mapped_ids = {entry.patient_id for entry in source_members.values()}
     visible_ids = set(visible.filter(pk__in=mapped_ids).values_list("pk", flat=True))
+    # Another PDS lookup method can return a different source key for the same
+    # person. Use the same exact-match rule as for manually linked patients,
+    # but reserve patients already identified by the current source keys.
+    matched_ids = {
+        source_members[key].patient_id for key in member_keys if key in source_members
+    }
     existing = {}
     for patient in visible.filter(pk__in=household.patients.values("pk")).exclude(
-        pk__in=mapped_ids
+        pk__in=matched_ids
     ):
         details = patient_details(
             patient.name, patient.date_of_birth, patient.phone_number
@@ -263,7 +282,7 @@ def save_members(household, organization, user, member_keys, members, pincode):
                 raise PDSImportConflict(
                     "An existing PDS member is unavailable in this organization."
                 )
-            if source.relationship != member["relationship"]:
+            if member["relationship"] and source.relationship != member["relationship"]:
                 source.relationship = member["relationship"]
                 source.save(update_fields=["relationship"])
             imported_ids.append(source.patient_id)

@@ -5,6 +5,7 @@ from rest_framework import serializers
 
 from care.emr.models.patient import Patient
 from care.emr.resources.patient.spec import GenderChoices
+from care_tn.household_status import VISIT_STATUSES
 from care_tn.models import (
     HOUSEHOLD_TAG_MAX_LENGTH,
     Household,
@@ -100,6 +101,11 @@ class HouseholdStatsRequestSerializer(serializers.Serializer):
     )
 
 
+class HouseholdListFilterSerializer(serializers.Serializer):
+    address = serializers.CharField(required=False, allow_blank=True, max_length=120)
+    visit_status = serializers.ChoiceField(choices=VISIT_STATUSES, required=False)
+
+
 class OrganizationHouseholdStatsSerializer(serializers.Serializer):
     organization = serializers.UUIDField()
     total = serializers.IntegerField(min_value=0)
@@ -139,6 +145,22 @@ class PDSHouseholdLookupRequestSerializer(serializers.Serializer):
     def validate_aadhaar(self, value):
         if not isinstance(self.initial_data.get("aadhaar"), str):
             message = "Enter Aadhaar as a 12-digit string."
+            raise serializers.ValidationError(message)
+        return value
+
+
+class PDSRationCardLookupRequestSerializer(serializers.Serializer):
+    ration_card_number = serializers.RegexField(
+        r"\A[0-9]{12}\Z",
+        max_length=12,
+        write_only=True,
+        error_messages={"invalid": "Enter a valid 12-digit ration card number."},
+    )
+    household_id = serializers.UUIDField(required=False)
+
+    def validate_ration_card_number(self, value):
+        if not isinstance(self.initial_data.get("ration_card_number"), str):
+            message = "Enter the ration card number as a 12-digit string."
             raise serializers.ValidationError(message)
         return value
 

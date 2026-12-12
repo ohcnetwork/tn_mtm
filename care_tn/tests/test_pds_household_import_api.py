@@ -28,7 +28,7 @@ from care_tn.pds_views import PDSLookupThrottle
 from care_tn.provider_errors import ProviderFailure
 
 AADHAAR = "222222222222"
-CARD_NUMBER = "SYNTHETIC-CARD-01"
+CARD_NUMBER = "000123450987"
 MANAGE_HOUSEHOLDS = "can_manage_tn_households"
 LOOKUP_HOUSEHOLD = "can_lookup_tn_households_by_aadhaar"
 CREATE_PATIENTS = PatientPermissions.can_create_patient.name
@@ -92,6 +92,12 @@ class PDSHouseholdImportAPITests(APITestCase):
         self.fetch = self.enterContext(
             patch("care_tn.pds_import.fetch_pds_household", return_value=self.family)
         )
+        self.fetch_ration_card = self.enterContext(
+            patch(
+                "care_tn.pds_import.fetch_pds_household_by_ration_card",
+                return_value=self.family,
+            )
+        )
         throttle = PDSLookupThrottle()
         for user in (self.admin, self.staff):
             key = throttle.get_cache_key(SimpleNamespace(user=user), None)
@@ -118,9 +124,9 @@ class PDSHouseholdImportAPITests(APITestCase):
             organization=self.parent, user=self.staff, role=role
         )
 
-    def url(self, action, organization=None):
+    def url(self, action, organization=None, *, source="aadhaar"):
         return reverse(
-            f"tn-household-{action}-aadhaar",
+            f"tn-household-{action}-{source}",
             kwargs={"organization_id": (organization or self.organization).external_id},
         )
 
@@ -131,14 +137,21 @@ class PDSHouseholdImportAPITests(APITestCase):
             format="json",
         )
 
+    def lookup_ration_card(self, *, organization=None, **overrides):
+        return self.client.post(
+            self.url("lookup", organization, source="ration-card"),
+            {"ration_card_number": CARD_NUMBER, **overrides},
+            format="json",
+        )
+
     def preview_token(self, **overrides):
         response = self.lookup(**overrides)
         self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
         return response.data["token"]
 
-    def apply(self, token, *, organization=None, **overrides):
+    def apply(self, token, *, organization=None, source="aadhaar", **overrides):
         return self.client.post(
-            self.url("import", organization),
+            self.url("import", organization, source=source),
             {"token": token, **overrides},
             format="json",
         )
@@ -216,15 +229,141 @@ class PDSHouseholdImportAPITests(APITestCase):
         self.assertEqual(response.data["code"], "pds_preview_cache")
         self.assertNotIn(AADHAAR, str(response.data))
 
-    def test_lookup_is_rate_limited_across_organizations(self):
+    def test_lookup_is_rate_limited_across_organizations_and_lookup_methods(self):
         allowed_lookups = PDSLookupThrottle().num_requests
-        for _ in range(allowed_lookups):
+        for _ in range(allowed_lookups - 1):
             self.assertEqual(self.lookup().status_code, status.HTTP_200_OK)
+        self.assertEqual(self.lookup_ration_card().status_code, status.HTTP_200_OK)
 
-        response = self.lookup(organization=self.sibling)
+        for lookup in (self.lookup, self.lookup_ration_card):
+            response = lookup(organization=self.sibling)
+            self.assertEqual(response.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
 
-        self.assertEqual(response.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
-        self.assertEqual(self.fetch.call_count, allowed_lookups)
+        self.assertEqual(self.fetch.call_count, allowed_lookups - 1)
+        self.fetch_ration_card.assert_called_once_with(CARD_NUMBER)
+
+    def test_ration_card_lookup_validates_identifier_and_returns_private_preview(self):
+        for card in (None, "", "12345", "1234567890AB", "\uff10" * 12, 123456789012):
+            with self.subTest(card=card):
+                response = self.lookup_ration_card(ration_card_number=card)
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertIn("ration_card_number", response.data)
+        self.fetch_ration_card.assert_not_called()
+
+        response = self.lookup_ration_card()
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.fetch_ration_card.assert_called_once_with(CARD_NUMBER)
+        self.fetch.assert_not_called()
+        self.assertIn("no-store", response.headers["Cache-Control"])
+        self.assertEqual(response.data["address"], self.family.address)
+        self.assertEqual(
+            [member["name"] for member in response.data["members"]],
+            [member.name for member in self.family.members],
+        )
+        self.assertNotIn(CARD_NUMBER, str(response.data))
+        self.assertNotIn("source_reference", str(response.data))
+        self.assertFalse(Household.objects.exists())
+        self.assertFalse(Patient.objects.exists())
+
+    def test_ration_card_lookup_requires_scoped_permission_and_local_target(self):
+        target = Household.objects.create(
+            organization=self.sibling, address="Other organization address"
+        )
+        self.client.force_authenticate(self.staff)
+        self.grant(MANAGE_HOUSEHOLDS, CREATE_PATIENTS, LIST_PATIENTS)
+        self.assertEqual(
+            self.lookup_ration_card().status_code, status.HTTP_403_FORBIDDEN
+        )
+
+        self.grant(LOOKUP_HOUSEHOLD)
+        self.assertEqual(
+            self.lookup_ration_card(organization=self.unrelated).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+        self.assertEqual(
+            self.lookup_ration_card(household_id=str(target.external_id)).status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+        self.fetch_ration_card.assert_not_called()
+
+        self.assertEqual(
+            self.lookup_ration_card(
+                organization=self.sibling, household_id=str(target.external_id)
+            ).status_code,
+            status.HTTP_200_OK,
+        )
+        self.fetch_ration_card.assert_called_once_with(CARD_NUMBER)
+
+    def test_ration_card_confirmation_reuses_household_and_members_from_aadhaar(self):
+        self.fetch.return_value = replace(
+            self.family,
+            members=tuple(
+                replace(member, source_reference=None, relationship=None)
+                for member in self.family.members
+            ),
+        )
+        original = self.apply(self.preview_token())
+        self.assertEqual(original.status_code, status.HTTP_200_OK, original.data)
+        household = Household.objects.get(external_id=original.data["id"])
+        patient_ids = set(household.patients.values_list("pk", flat=True))
+        self.assertEqual(len(patient_ids), len(self.family.members))
+
+        for _ in range(2):
+            ration_preview = self.lookup_ration_card()
+            self.assertEqual(
+                ration_preview.status_code, status.HTTP_200_OK, ration_preview.data
+            )
+            confirmation = self.apply(ration_preview.data["token"], source="pds")
+            self.assertEqual(confirmation.status_code, status.HTTP_200_OK)
+            self.assertEqual(confirmation.data["id"], original.data["id"])
+            self.assertEqual(self.apply(self.preview_token()).data, original.data)
+
+        self.assertEqual(Household.objects.count(), 1)
+        self.assertEqual(Patient.objects.count(), len(self.family.members))
+        self.assertEqual(
+            set(household.patients.values_list("pk", flat=True)), patient_ids
+        )
+        people_url = reverse(
+            "tn-household-patients",
+            kwargs={
+                "organization_id": self.organization.external_id,
+                "household_id": household.external_id,
+            },
+        )
+        people = self.client.get(people_url).data["results"]
+        self.assertEqual(
+            {person["name"]: person["relationship"] for person in people},
+            {member.name: member.relationship for member in self.family.members},
+        )
+
+    def test_ration_card_confirmation_is_bound_to_staff_organization_and_target(self):
+        target = Household.objects.create(
+            organization=self.organization, address="Verified address"
+        )
+        preview = self.lookup_ration_card(household_id=str(target.external_id))
+        self.assertEqual(preview.status_code, status.HTTP_200_OK, preview.data)
+        token = preview.data["token"]
+        self.assertEqual(
+            self.apply(token, organization=self.sibling, source="pds").status_code,
+            status.HTTP_410_GONE,
+        )
+
+        self.grant(MANAGE_HOUSEHOLDS, LOOKUP_HOUSEHOLD, CREATE_PATIENTS, LIST_PATIENTS)
+        self.client.force_authenticate(self.staff)
+        self.assertEqual(
+            self.apply(token, source="pds").status_code, status.HTTP_410_GONE
+        )
+        self.assertFalse(target.patients.exists())
+
+        self.client.force_authenticate(self.admin)
+        confirmation = self.apply(token, source="pds")
+        self.assertEqual(
+            confirmation.status_code, status.HTTP_200_OK, confirmation.data
+        )
+        self.assertEqual(confirmation.data["id"], str(target.external_id))
+        self.assertEqual(confirmation.data["address"], target.address)
+        self.assertEqual(target.patients.count(), len(self.family.members))
 
     def test_preview_returns_the_full_household_without_private_identifiers_or_writes(
         self,

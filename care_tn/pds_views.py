@@ -1,7 +1,7 @@
 from django.utils.cache import add_never_cache_headers
 from django.utils.decorators import method_decorator
 from django.views.decorators.debug import sensitive_post_parameters, sensitive_variables
-from drf_spectacular.utils import extend_schema
+from drf_spectacular.utils import extend_schema, extend_schema_view
 from rest_framework import status
 from rest_framework.exceptions import APIException, NotFound, PermissionDenied
 from rest_framework.parsers import JSONParser
@@ -27,6 +27,7 @@ from care_tn.serializers import (
     PDSHouseholdImportRequestSerializer,
     PDSHouseholdLookupRequestSerializer,
     PDSHouseholdPreviewSerializer,
+    PDSRationCardLookupRequestSerializer,
 )
 from care_tn.views import HouseholdOrganizationAccess
 
@@ -43,7 +44,7 @@ class PDSHouseholdView(HouseholdOrganizationAccess, APIView):
         super().permissions_controller(request)
         if self.organization.org_type != "govt":
             raise PermissionDenied(
-                "Aadhaar lookup is unavailable for this organization."
+                "PDS household lookup is unavailable for this organization."
             )
         organization_ids = [self.organization.pk, *self.organization.parent_cache]
         handler = AuthorizationHandler()
@@ -59,7 +60,7 @@ class PDSHouseholdView(HouseholdOrganizationAccess, APIView):
             for permission in required
         ):
             raise PermissionDenied(
-                "You do not have Aadhaar household import access in this organization."
+                "You do not have PDS household import access in this organization."
             )
         return True
 
@@ -77,6 +78,9 @@ class PDSLookupThrottle(UserRateThrottle):
 @method_decorator(sensitive_post_parameters(), name="dispatch")
 class PDSHouseholdLookupView(PDSHouseholdView):
     throttle_classes = (PDSLookupThrottle,)
+    serializer_class = PDSHouseholdLookupRequestSerializer
+    not_found_detail = "No PDS household was found for this Aadhaar."
+    settings_prefix = None
 
     @extend_schema(
         request=PDSHouseholdLookupRequestSerializer,
@@ -84,25 +88,42 @@ class PDSHouseholdLookupView(PDSHouseholdView):
     )
     @sensitive_variables("serializer")
     def post(self, request, organization_id):
-        serializer = PDSHouseholdLookupRequestSerializer(data=request.data)
+        serializer = self.serializer_class(data=request.data)
         serializer.is_valid(raise_exception=True)
         try:
             preview = create_pds_preview(
                 self.organization, request.user, **serializer.validated_data
             )
         except PDSHouseholdNotFound:
-            raise NotFound("No PDS household was found for this Aadhaar.") from None
+            raise NotFound(self.not_found_detail) from None
         except PDSLookupUnavailable:
             raise HouseholdProviderUnavailable(
-                "PDS", ProviderFailure.CONFIGURATION
+                "PDS",
+                ProviderFailure.CONFIGURATION,
+                settings_prefix=self.settings_prefix,
             ) from None
         except PDSLookupError as error:
             if error.failure is not None:
                 raise HouseholdProviderUnavailable(
-                    "PDS", error.failure, upstream_status=error.upstream_status
+                    "PDS",
+                    error.failure,
+                    upstream_status=error.upstream_status,
+                    settings_prefix=self.settings_prefix,
                 ) from None
             raise PDSProviderFailure from None
         return Response(PDSHouseholdPreviewSerializer(preview).data)
+
+
+@extend_schema_view(
+    post=extend_schema(
+        request=PDSRationCardLookupRequestSerializer,
+        responses=PDSHouseholdPreviewSerializer,
+    )
+)
+class PDSRationCardLookupView(PDSHouseholdLookupView):
+    serializer_class = PDSRationCardLookupRequestSerializer
+    not_found_detail = "No PDS household was found for this ration card."
+    settings_prefix = "PDS_RATION_CARD"
 
 
 @method_decorator(sensitive_post_parameters(), name="dispatch")

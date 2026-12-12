@@ -2,7 +2,11 @@ from django.db import transaction
 from django.urls import path
 from rest_framework.routers import SimpleRouter
 
-from care_tn.pds_views import PDSHouseholdImportView, PDSHouseholdLookupView
+from care_tn.pds_views import (
+    PDSHouseholdImportView,
+    PDSHouseholdLookupView,
+    PDSRationCardLookupView,
+)
 from care_tn.views import HouseholdStatsView, HouseholdViewSet, NHMHouseholdImportView
 
 router = SimpleRouter(use_regex_path=False)
@@ -19,9 +23,19 @@ urlpatterns = [
         name="tn-household-lookup-aadhaar",
     ),
     path(
+        "organizations/<uuid:organization_id>/households/lookup-ration-card/",
+        transaction.non_atomic_requests(PDSRationCardLookupView.as_view()),
+        name="tn-household-lookup-ration-card",
+    ),
+    path(
         "organizations/<uuid:organization_id>/households/import-aadhaar/",
         transaction.non_atomic_requests(PDSHouseholdImportView.as_view()),
         name="tn-household-import-aadhaar",
+    ),
+    path(
+        "organizations/<uuid:organization_id>/households/import-pds/",
+        transaction.non_atomic_requests(PDSHouseholdImportView.as_view()),
+        name="tn-household-import-pds",
     ),
     path(
         "organizations/<uuid:organization_id>/households/import-nhm/",
