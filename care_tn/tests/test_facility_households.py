@@ -3,7 +3,11 @@ from uuid import uuid4
 from rest_framework import status
 from rest_framework.test import APITestCase
 
-from care.emr.models.organization import Organization, OrganizationUser
+from care.emr.models.organization import (
+    FacilityOrganizationUser,
+    Organization,
+    OrganizationUser,
+)
 from care.facility.models.facility import REVERSE_REVERSE_FACILITY_TYPES, Facility
 from care.security.models import PermissionModel, RoleModel, RolePermission
 from care.security.permissions.base import PermissionController
@@ -83,6 +87,17 @@ class FacilityHouseholdAPITests(APITestCase):
             organization=organization, user=self.user, role=role
         )
 
+    def join(self, facility):
+        # Any role in any of the facility's organizations gives access.
+        role = RoleModel.objects.create(
+            name=f"Test role {uuid4()}", contexts=[RoleContext.FACILITY.value]
+        )
+        FacilityOrganizationUser.objects.create(
+            organization=facility.default_internal_organization,
+            user=self.user,
+            role=role,
+        )
+
     def url(self, facility=None):
         facility = facility or self.facility
         return f"/api/care_tn/facilities/{facility.external_id}/households/"
@@ -116,16 +131,25 @@ class FacilityHouseholdAPITests(APITestCase):
         response = self.client.get(self.url(self.other_facility))
         self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
 
-    def test_list_contains_households_the_user_can_access(self):
-        self.assert_list()
+    def test_listing_requires_access_to_the_facility(self):
+        response = self.client.get(self.url())
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
 
-        self.grant(self.organization, VIEW_HOUSEHOLDS)
-        [record] = self.assert_list(self.household)
+        # Household access in a government organization is not facility access.
+        self.grant(self.parent, VIEW_HOUSEHOLDS, MANAGE_HOUSEHOLDS)
+        response = self.client.get(self.url())
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+        self.join(self.other_facility)
+        response = self.client.get(self.url())
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_facility_members_see_every_active_household_of_the_facility(self):
+        self.join(self.facility)
+        [sibling, record] = self.assert_list(self.sibling_household, self.household)
         self.assertEqual(record["facility"], str(self.facility.external_id))
         self.assertEqual(record["organization"], str(self.organization.external_id))
-
-        self.grant(self.parent, MANAGE_HOUSEHOLDS)
-        self.assert_list(self.sibling_household, self.household)
+        self.assertEqual(sibling["organization"], str(self.sibling.external_id))
 
     def test_superusers_see_every_active_household_of_the_facility(self):
         self.client.force_authenticate(self.admin)
@@ -236,24 +260,19 @@ class FacilityHouseholdAPITests(APITestCase):
             "not_verified": 1,
             "not_visited": 1,
         }
-        empty = {"total": 0, "verified": 0, "not_verified": 0, "not_visited": 0}
-        self.assertEqual(self.stats(), {**empty, "areas": []})
+        expected = {"total": 3, "verified": 1, "not_verified": 1, "not_visited": 1}
+        expected["areas"] = [first_ward, other_ward]
 
-        self.grant(self.organization, VIEW_HOUSEHOLDS)
-        self.assertEqual(
-            self.stats(),
-            {"total": 1, "verified": 1, "not_verified": 0, "not_visited": 0}
-            | {"areas": [first_ward]},
-        )
+        self.join(self.facility)
+        self.assertEqual(self.stats(), expected)
 
         self.client.force_authenticate(self.admin)
-        self.assertEqual(
-            self.stats(),
-            {"total": 3, "verified": 1, "not_verified": 1, "not_visited": 1}
-            | {"areas": [first_ward, other_ward]},
-        )
+        self.assertEqual(self.stats(), expected)
 
-    def test_stats_need_a_known_facility_and_authentication(self):
+    def test_stats_need_a_known_facility_access_and_authentication(self):
+        response = self.client.get(f"{self.url()}stats/")
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
         self.client.force_authenticate(self.admin)
         response = self.client.get(
             f"/api/care_tn/facilities/{uuid4()}/households/stats/"

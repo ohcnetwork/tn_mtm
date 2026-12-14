@@ -8,7 +8,12 @@ from django.utils.functional import cached_property
 from drf_spectacular.utils import OpenApiParameter, extend_schema, extend_schema_view
 from rest_framework import status
 from rest_framework.decorators import action
-from rest_framework.exceptions import APIException, NotFound, PermissionDenied
+from rest_framework.exceptions import (
+    APIException,
+    NotFound,
+    PermissionDenied,
+    ValidationError,
+)
 from rest_framework.filters import OrderingFilter
 from rest_framework.generics import ListAPIView
 from rest_framework.parsers import JSONParser
@@ -17,8 +22,8 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework.viewsets import ModelViewSet, ReadOnlyModelViewSet
 
-from care.emr.models.organization import Organization, OrganizationUser
-from care.emr.models.patient import Patient
+from care.emr.models.organization import FacilityOrganizationUser, Organization
+from care.emr.models.patient import Patient, PatientIdentifier, PatientIdentifierConfig
 from care.emr.models.tag_config import TagConfig
 from care.facility.models.facility import Facility
 from care.security.authorization import AuthorizationController, AuthorizationHandler
@@ -213,33 +218,18 @@ def filter_households(households, query_params):
     return households
 
 
-def households_with_access(households, user):
-    if user.is_superuser:
-        return households
-    roles = AuthorizationHandler().get_role_from_permissions(
-        [
-            HouseholdPermissions.can_view_tn_households.name,
-            HouseholdPermissions.can_manage_tn_households.name,
-        ]
-    )
-    organizations = list(
-        OrganizationUser.objects.filter(user=user, role_id__in=roles).values_list(
-            "organization_id", flat=True
-        )
-    )
-    return households.filter(
-        Q(organization_id__in=organizations)
-        | Q(organization__parent_cache__overlap=organizations)
-    )
-
-
 def facility_households(facility_id, user):
     facility = get_object_or_404(Facility.objects.all(), external_id=facility_id)
-    # A facility's households can span organizations. Include only those the
-    # user can already see through household access in their organization.
-    return households_with_access(
-        Household.objects.filter(facility=facility, organization__deleted=False), user
-    )
+    # Membership in any of the facility's organizations gives access to all
+    # of its households, whichever government organization they belong to.
+    if not (
+        user.is_superuser
+        or FacilityOrganizationUser.objects.filter(
+            user=user, organization__facility=facility
+        ).exists()
+    ):
+        raise PermissionDenied("You do not have access to this facility")
+    return Household.objects.filter(facility=facility, organization__deleted=False)
 
 
 @extend_schema_view(
@@ -434,11 +424,40 @@ class PatientPrimaryFacilityViewSet(ReadOnlyModelViewSet):
             links = links.filter(facility__external_id=facility)
         if patient := filters.validated_data.get("patient"):
             links = links.filter(patient__external_id=patient)
+        if name := filters.validated_data.get("name"):
+            links = links.filter(patient__name__icontains=name)
+        if config := filters.validated_data.get("identifier_config"):
+            links = self.filter_identifier(
+                links, config, filters.validated_data["identifier"]
+            )
         if tags := filters.validated_data.get("tags"):
             links = self.filter_tags(
                 links, tags, filters.validated_data["tags_behavior"]
             )
         return links
+
+    def filter_identifier(self, links, config_id, value):
+        # Match identifiers the way Care's patient search does.
+        config = PatientIdentifierConfig.objects.filter(external_id=config_id).first()
+        if config is None:
+            raise ValidationError({"identifier_config": "Identifier config not found."})
+        if config.facility and not AuthorizationController.call(
+            "can_list_facility_patient_identifier_config",
+            self.request.user,
+            config.facility,
+        ):
+            raise PermissionDenied(
+                "Cannot search for patient identifier configs in this facility"
+            )
+        identifiers = PatientIdentifier.objects.filter(config=config)
+        retrieve_config = (config.config or {}).get("retrieve_config", {})
+        if retrieve_config.get("retrieve_partial_search", False):
+            # Every word of the value must appear in the identifier.
+            for term in value.split():
+                identifiers = identifiers.filter(value__icontains=term)
+        else:
+            identifiers = identifiers.filter(value=value)
+        return links.filter(patient__in=identifiers.values("patient_id"))
 
     @staticmethod
     def filter_tags(links, tag_ids, behavior):
