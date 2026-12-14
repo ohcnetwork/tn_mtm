@@ -75,7 +75,9 @@ Merge the plug entry with any existing `ADDITIONAL_PLUGS` entries. For a deploym
 
 The upgrade grants household viewing to all active existing roles, including custom roles. `sync_permissions_roles` keeps the grant on built-in roles and grants household management and PDS lookup to **Administrator**. Care already grants this role `can_list_patients` and `can_create_patient`, which PDS imports also require. Assign roles in the household's organization or one of its ancestors. Grant these permissions to custom roles responsible for the same tasks.
 
-The patient list and membership operations also apply Care's patient list visibility. A patient can be added if their geographic organization or a current explicit organization assignment is in the household's organization or a descendant. The patient list applies that same affiliation check each time it is read. A patient may be linked to more than one household.
+A role in a household's facility also covers that household's own pages: its record, edits, deletion and patient membership. Viewing needs `can_view_tn_households` or `can_manage_tn_households` in any of the facility's organizations, and changes need `can_manage_tn_households`. The organization's household list, creating households, imports and PDS lookups still need a role in the organization.
+
+The patient list and membership operations also apply Care's patient list visibility. A patient can be added if their geographic organization or a current explicit organization assignment is in the household's organization or a descendant, and the caller can list them or registered them. A patient added to a household that has a facility takes that facility as their primary facility unless they already have one. The patient list applies that same affiliation check each time it is read. A patient may be linked to more than one household.
 
 ## Organization household stats
 
@@ -87,7 +89,7 @@ Care returns results for organizations the caller can view or manage, including 
 
 `GET /api/care_tn/facilities/{facility_id}/households/` lists the households linked to a Care facility. It returns the same paginated household records and accepts the same `address`, `visit_status` and `tag` filters as the organization household list. A `tag` matches households in any organization with that label.
 
-A facility's households can belong to several organizations. Any role in any of the facility's organizations lets the caller see all of them. Household permissions in a government organization do not grant access to the facility list. A caller without facility access gets 403, and an unknown or deleted facility returns 404.
+A facility's households can belong to several organizations. A role with `can_view_tn_households` or `can_manage_tn_households` in any of the facility's organizations lets the caller see all of them. Household permissions in a government organization do not grant access to the facility list. A caller without facility access gets 403, and an unknown or deleted facility returns 404.
 
 `GET /api/care_tn/facilities/{facility_id}/households/stats/` counts the same households for the status tabs. It returns `total`, `verified`, `not_verified` and `not_visited`, and `areas` with the same counts per owning organization, including its `organization` UUID and `name`. Areas are sorted by name. A household tagged both **Address verified** and **Visited, not verified** counts as verified.
 
@@ -298,7 +300,7 @@ The CSV has `facility_slug` and `ration_shop_code` columns. Shop codes are store
 
 ## Patient primary facility
 
-The plug stores one primary facility per patient in `care_tn.PatientPrimaryFacility`. The API only reads these records. Scripts write them, for example:
+The plug stores one primary facility per patient in `care_tn.PatientPrimaryFacility`. Adding a patient without one to a household that has a facility records that facility. Otherwise scripts write them, for example:
 
 ```python
 PatientPrimaryFacility.objects.update_or_create(
@@ -319,7 +321,9 @@ PatientPrimaryFacility.objects.update_or_create(
 | `ordering` | `created_date` or `modified_date`, with a `-` prefix for descending. The default is the most recently changed record first. |
 | `limit`, `offset` | Pagination |
 
-The list includes only patients the caller can list in Care. That access comes from `can_list_patients` in the patient's organization or one of its ancestors, or a direct patient assignment. Records whose patient or facility is deleted are omitted. `GET people/{id}/` returns one record when Care lets the caller view the patient. Otherwise it returns 404.
+The list includes only patients the caller can list. That access comes from `can_list_patients` in the patient's organization or one of its ancestors, a direct patient assignment, or `can_list_patients` in any of the organizations of the patient's primary facility. Records whose patient or facility is deleted are omitted. `GET people/{id}/` returns one record when the caller can view the patient. Otherwise it returns 404.
+
+The plug adds the primary facility rule to Care's own patient access, so Care's patient list and patient record follow it too. It overrides `get_filtered_patients` and `can_view_patient_obj` only: clinical data and every change to a patient still follow Care's rules.
 
 ## Tests
 
