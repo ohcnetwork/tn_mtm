@@ -5,6 +5,7 @@ from rest_framework import serializers
 
 from care.emr.models.patient import Patient
 from care.emr.resources.patient.spec import GenderChoices
+from care.emr.tagging.base import PatientFacilityTagManager, PatientInstanceTagManager
 from care.users.models import User
 from care_tn.household_status import VISIT_STATUSES
 from care_tn.identifiers import smart_card_config
@@ -15,7 +16,6 @@ from care_tn.models import (
     HouseholdTag,
     PatientPrimaryFacility,
     normalize_household_tag,
-    patient_tag_names,
 )
 
 
@@ -148,6 +148,19 @@ class HouseholdSerializer(serializers.ModelSerializer):
         household.tags.set(tags)
 
 
+def instance_tags(patient):
+    """The patient's instance tags as Care's patient API renders them: tag
+    configs with their parent, colour and expiry."""
+    return PatientInstanceTagManager().render_tags(patient)
+
+
+def facility_tags(patient, facility):
+    """The patient's tags from that facility, rendered like instance tags."""
+    if facility is None:
+        return []
+    return PatientFacilityTagManager(facility).render_tags(patient)
+
+
 class PatientSummarySerializer(serializers.ModelSerializer):
     id = serializers.UUIDField(source="external_id", read_only=True)
 
@@ -160,20 +173,25 @@ class PatientSummarySerializer(serializers.ModelSerializer):
 class HouseholdPatientSerializer(PatientSummarySerializer):
     relationship = serializers.CharField(read_only=True, allow_null=True)
     name_tamil = serializers.CharField(read_only=True, allow_null=True)
-    tags = serializers.SerializerMethodField()
+    instance_tags = serializers.SerializerMethodField()
+    facility_tags = serializers.SerializerMethodField()
 
     class Meta(PatientSummarySerializer.Meta):
         fields = (
             *PatientSummarySerializer.Meta.fields,
             "relationship",
             "name_tamil",
-            "tags",
+            "instance_tags",
+            "facility_tags",
         )
         read_only_fields = fields
 
-    def get_tags(self, patient) -> list[str]:
-        # Instance tags, and the tags of the household's facility when it has one.
-        return patient_tag_names(patient, self.context.get("facility"))
+    def get_instance_tags(self, patient) -> list[dict]:
+        return instance_tags(patient)
+
+    def get_facility_tags(self, patient) -> list[dict]:
+        # The household's facility; a household without one has none.
+        return facility_tags(patient, self.context.get("facility"))
 
 
 class HouseholdStatsRequestSerializer(serializers.Serializer):
@@ -316,14 +334,20 @@ class PatientPrimaryFacilitySerializer(serializers.ModelSerializer):
     id = serializers.UUIDField(source="external_id", read_only=True)
     patient = PatientSummarySerializer(read_only=True)
     facility = serializers.UUIDField(source="facility.external_id", read_only=True)
-    tags = serializers.ListField(
-        source="tag_names", child=serializers.CharField(), read_only=True
-    )
+    instance_tags = serializers.SerializerMethodField()
+    facility_tags = serializers.SerializerMethodField()
 
     class Meta:
         model = PatientPrimaryFacility
-        fields = ("id", "patient", "facility", "tags")
+        fields = ("id", "patient", "facility", "instance_tags", "facility_tags")
         read_only_fields = fields
+
+    def get_instance_tags(self, link) -> list[dict]:
+        return instance_tags(link.patient)
+
+    def get_facility_tags(self, link) -> list[dict]:
+        # The primary facility's tags.
+        return facility_tags(link.patient, link.facility)
 
 
 class PatientPrimaryFacilityListFilterSerializer(serializers.Serializer):

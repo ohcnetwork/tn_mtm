@@ -30,20 +30,6 @@ def patients_in_organization(patients, organization_id):
 FAMILY_HEAD = "family head"
 
 
-def patient_tag_names(patient, facility=None):
-    """Labels of the patient's Care tags, sorted, including the facility's
-    own tags when a facility is given."""
-    from care.emr.tagging.base import (
-        PatientFacilityTagManager,
-        PatientInstanceTagManager,
-    )
-
-    tags = PatientInstanceTagManager().render_tags(patient)
-    if facility is not None:
-        tags = [*tags, *PatientFacilityTagManager(facility).render_tags(patient)]
-    return sorted(tag["display"] for tag in tags)
-
-
 def is_family_head(relationship):
     return normalize("NFC", relationship or "").strip().casefold() == FAMILY_HEAD
 
@@ -195,10 +181,6 @@ class PatientPrimaryFacility(models.Model):
 
     def __str__(self):
         return f"Patient {self.patient_id}, facility {self.facility_id}"
-
-    @property
-    def tag_names(self):
-        return patient_tag_names(self.patient, self.facility)
 
 
 RATION_SHOP_CODE_MAX_LENGTH = 20
