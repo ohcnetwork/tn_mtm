@@ -164,7 +164,11 @@ class PDSHouseholdMember(models.Model):
 
 
 class PatientPrimaryFacility(models.Model):
-    """The facility a patient primarily belongs to. Set outside the plug's API."""
+    """The facility a patient primarily belongs to.
+
+    A role in this facility lets staff list and view the patient. Adding the
+    patient to a household with a facility sets it when it is missing.
+    """
 
     external_id = models.UUIDField(default=uuid4, unique=True, editable=False)
     patient = models.OneToOneField(

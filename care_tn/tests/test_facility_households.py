@@ -69,9 +69,15 @@ class FacilityHouseholdAPITests(APITestCase):
         self.client.force_authenticate(self.user)
 
     def grant(self, organization, *slugs):
+        role = self.role(RoleContext.GOVT_ORG, *slugs)
+        OrganizationUser.objects.create(
+            organization=organization, user=self.user, role=role
+        )
+
+    def role(self, context, *slugs):
         metadata = PermissionController.get_permissions()
         role = RoleModel.objects.create(
-            name=f"Test role {uuid4()}", contexts=[RoleContext.GOVT_ORG.value]
+            name=f"Test role {uuid4()}", contexts=[context.value]
         )
         for slug in slugs:
             permission, _ = PermissionModel.objects.get_or_create(
@@ -83,15 +89,12 @@ class FacilityHouseholdAPITests(APITestCase):
                 },
             )
             RolePermission.objects.create(role=role, permission=permission)
-        OrganizationUser.objects.create(
-            organization=organization, user=self.user, role=role
-        )
+        return role
 
     def join(self, facility):
-        # Any role in any of the facility's organizations gives access.
-        role = RoleModel.objects.create(
-            name=f"Test role {uuid4()}", contexts=[RoleContext.FACILITY.value]
-        )
+        # A role that can view households, in any of the facility's
+        # organizations, gives access.
+        role = self.role(RoleContext.FACILITY, VIEW_HOUSEHOLDS)
         FacilityOrganizationUser.objects.create(
             organization=facility.default_internal_organization,
             user=self.user,

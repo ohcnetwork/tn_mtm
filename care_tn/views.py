@@ -22,12 +22,13 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework.viewsets import ModelViewSet, ReadOnlyModelViewSet
 
-from care.emr.models.organization import FacilityOrganizationUser, Organization
+from care.emr.models.organization import Organization
 from care.emr.models.patient import Patient, PatientIdentifier, PatientIdentifierConfig
 from care.emr.models.tag_config import TagConfig
 from care.facility.models.facility import Facility
 from care.security.authorization import AuthorizationController, AuthorizationHandler
 from care.utils.pagination.care_pagination import CareLimitOffsetPagination
+from care_tn.facility_access import has_facility_permission
 from care_tn.household_stats import (
     facility_household_stats,
     household_stats,
@@ -80,15 +81,32 @@ class HouseholdOrganizationAccess:
         permissions = [HouseholdPermissions.can_manage_tn_households.name]
         if self.allow_view_only and request.method in SAFE_METHODS:
             permissions.append(HouseholdPermissions.can_view_tn_households.name)
-        if not AuthorizationHandler().check_permission_in_organization(
+        if AuthorizationHandler().check_permission_in_organization(
             permissions,
             request.user,
             [organization.pk, *organization.parent_cache],
-        ):
-            raise PermissionDenied(
-                "You do not have household access in this organization."
+        ) or self.household_facility_allows(request.user, permissions):
+            return True
+        raise PermissionDenied("You do not have household access in this organization.")
+
+    def household_facility_allows(self, user, permissions):
+        # A role in a household's facility covers that household's own pages.
+        # Lists, creation and imports still need a role in the organization.
+        household_id = self.kwargs.get("household_id")
+        if household_id is None:
+            return False
+        household = (
+            Household.objects.filter(
+                organization=self.organization,
+                external_id=household_id,
+                facility__isnull=False,
             )
-        return True
+            .select_related("facility")
+            .first()
+        )
+        return household is not None and has_facility_permission(
+            user, household.facility, permissions
+        )
 
 
 class HouseholdStatsView(APIView):
@@ -220,13 +238,16 @@ def filter_households(households, query_params):
 
 def facility_households(facility_id, user):
     facility = get_object_or_404(Facility.objects.all(), external_id=facility_id)
-    # Membership in any of the facility's organizations gives access to all
-    # of its households, whichever government organization they belong to.
-    if not (
-        user.is_superuser
-        or FacilityOrganizationUser.objects.filter(
-            user=user, organization__facility=facility
-        ).exists()
+    # A role that can view or manage households, in any of the facility's
+    # organizations, gives access to all of its households, whichever
+    # government organization they belong to.
+    if not has_facility_permission(
+        user,
+        facility,
+        [
+            HouseholdPermissions.can_view_tn_households.name,
+            HouseholdPermissions.can_manage_tn_households.name,
+        ],
     ):
         raise PermissionDenied("You do not have access to this facility")
     return Household.objects.filter(facility=facility, organization__deleted=False)
@@ -337,10 +358,21 @@ class HouseholdViewSet(HouseholdOrganizationAccess, ModelViewSet):
     def add_patient(self, request, patient_id, *args, **kwargs):
         household = self.get_object()
         patients = self.organization_patients(Patient.objects.all())
-        patient = get_object_or_404(
-            self.filter_visible_patients(patients), external_id=patient_id
-        )
+        # Staff may also add a person they have just registered: until the
+        # person has a primary facility, Care may not list them for the staff.
+        patient = (
+            self.filter_visible_patients(patients)
+            .filter(external_id=patient_id)
+            .first()
+        ) or patients.filter(external_id=patient_id, created_by=request.user).first()
+        if patient is None:
+            raise NotFound
         household.patients.add(patient)
+        if household.facility_id:
+            # A member without a primary facility takes the household's.
+            PatientPrimaryFacility.objects.get_or_create(
+                patient=patient, defaults={"facility_id": household.facility_id}
+            )
         refresh_family_head(household)
         return Response(status=status.HTTP_204_NO_CONTENT)
 
