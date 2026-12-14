@@ -323,7 +323,7 @@ PatientPrimaryFacility.objects.update_or_create(
 
 The list includes only patients the caller can list. That access comes from `can_list_patients` in the patient's organization or one of its ancestors, a direct patient assignment, or `can_list_patients` in any of the organizations of the patient's primary facility. Records whose patient or facility is deleted are omitted. `GET people/{id}/` returns one record when the caller can view the patient. Otherwise it returns 404.
 
-The plug adds the primary facility rule to Care's own patient access, so Care's patient list and patient record follow it too. It overrides `get_filtered_patients` and `can_view_patient_obj` only: clinical data and every change to a patient still follow Care's rules.
+The plug adds the primary facility rule to Care's own patient access, so Care's patient list and patient record follow it too. It overrides `get_filtered_patients` and `can_view_patient_obj` only. Care lets anyone who can view a patient list and open the patient's encounters, so staff with that role can too, as area staff can. Clinical data checked with `can_view_clinical_data`, questionnaire responses and every change to a patient still follow Care's rules.
 
 ## Tests
 

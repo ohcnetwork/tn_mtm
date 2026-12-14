@@ -43,11 +43,14 @@ class NHMHouseholdImportAPITests(APITestCase):
     @staticmethod
     def grant(user, organization, permission):
         role = RoleModel.objects.create(name=f"NHM {user.username}")
-        stored_permission = PermissionModel.objects.create(
+        # Migrations already store some of the plug's permissions.
+        stored_permission, _ = PermissionModel.objects.get_or_create(
             slug=permission.name,
-            name=permission.value.name,
-            description=permission.value.description,
-            context=permission.value.context.value,
+            defaults={
+                "name": permission.value.name,
+                "description": permission.value.description,
+                "context": permission.value.context.value,
+            },
         )
         RolePermission.objects.create(role=role, permission=stored_permission)
         OrganizationUser.objects.create(organization=organization, role=role, user=user)
