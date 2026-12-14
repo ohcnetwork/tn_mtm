@@ -30,7 +30,10 @@ class FacilityHouseholdAPITests(APITestCase):
     def setUpTestData(cls):
         cls.user = User.objects.create_user(username="tn-facility-household-user")
         cls.admin = User.objects.create_user(
-            username="tn-facility-household-admin", is_superuser=True
+            username="tn-facility-household-admin",
+            first_name="Kavya",
+            last_name="R",
+            is_superuser=True,
         )
         cls.parent = Organization.objects.create(name="District", org_type="govt")
         cls.organization = Organization.objects.create(
@@ -83,6 +86,11 @@ class FacilityHouseholdAPITests(APITestCase):
     def url(self, facility=None):
         facility = facility or self.facility
         return f"/api/care_tn/facilities/{facility.external_id}/households/"
+
+    def stats(self):
+        response = self.client.get(f"{self.url()}stats/")
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        return response.data
 
     def assert_list(self, *expected, query=None):
         response = self.client.get(self.url(), query)
@@ -158,3 +166,100 @@ class FacilityHouseholdAPITests(APITestCase):
                 str(self.unassigned.external_id): None,
             },
         )
+
+    def test_list_can_be_sorted_by_address_or_last_update(self):
+        self.client.force_authenticate(self.admin)
+        self.assert_list(
+            self.household, self.sibling_household, query={"ordering": "address"}
+        )
+        self.assert_list(
+            self.sibling_household, self.household, query={"ordering": "-address"}
+        )
+        self.assert_list(
+            self.household, self.sibling_household, query={"ordering": "modified_date"}
+        )
+
+        self.household.save()
+        self.assert_list(
+            self.household, self.sibling_household, query={"ordering": "-modified_date"}
+        )
+
+        response = self.client.get(self.url(), {"ordering": "name"})
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_records_show_when_and_by_whom_they_were_last_updated(self):
+        self.client.force_authenticate(self.admin)
+        [_, record] = self.assert_list(self.sibling_household, self.household)
+        self.assertIsNone(record["updated_by"])
+        previous = record["modified_date"]
+
+        response = self.client.patch(
+            f"/api/care_tn/organizations/{self.organization.external_id}"
+            f"/households/{self.household.external_id}/",
+            {"tags": ["Follow-up"]},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        [_, record] = self.assert_list(self.sibling_household, self.household)
+        self.assertEqual(
+            record["updated_by"],
+            {
+                "id": str(self.admin.external_id),
+                "username": "tn-facility-household-admin",
+                "first_name": "Kavya",
+                "last_name": "R",
+            },
+        )
+        self.assertGreater(record["modified_date"], previous)
+
+    def test_stats_count_each_status_overall_and_per_area(self):
+        HouseholdSerializer.replace_tags(self.household, ["Address verified"])
+        HouseholdSerializer.replace_tags(
+            self.sibling_household, ["Visited, not verified"]
+        )
+        Household.objects.create(
+            organization=self.sibling, facility=self.facility, address="5 Temple Street"
+        )
+        first_ward = {
+            "organization": str(self.organization.external_id),
+            "name": "First Ward",
+            "total": 1,
+            "verified": 1,
+            "not_verified": 0,
+            "not_visited": 0,
+        }
+        other_ward = {
+            "organization": str(self.sibling.external_id),
+            "name": "Other Ward",
+            "total": 2,
+            "verified": 0,
+            "not_verified": 1,
+            "not_visited": 1,
+        }
+        empty = {"total": 0, "verified": 0, "not_verified": 0, "not_visited": 0}
+        self.assertEqual(self.stats(), {**empty, "areas": []})
+
+        self.grant(self.organization, VIEW_HOUSEHOLDS)
+        self.assertEqual(
+            self.stats(),
+            {"total": 1, "verified": 1, "not_verified": 0, "not_visited": 0}
+            | {"areas": [first_ward]},
+        )
+
+        self.client.force_authenticate(self.admin)
+        self.assertEqual(
+            self.stats(),
+            {"total": 3, "verified": 1, "not_verified": 1, "not_visited": 1}
+            | {"areas": [first_ward, other_ward]},
+        )
+
+    def test_stats_need_a_known_facility_and_authentication(self):
+        self.client.force_authenticate(self.admin)
+        response = self.client.get(
+            f"/api/care_tn/facilities/{uuid4()}/households/stats/"
+        )
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+        self.client.force_authenticate(user=None)
+        response = self.client.get(f"{self.url()}stats/")
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)

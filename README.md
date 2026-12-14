@@ -89,6 +89,8 @@ Care returns results for organizations the caller can view or manage, including 
 
 A facility's households can belong to several organizations. The list includes a household only when the caller has `can_view_tn_households` or `can_manage_tn_households` in its organization or one of its ancestors. Facility roles alone do not grant access. An unknown or deleted facility returns 404.
 
+`GET /api/care_tn/facilities/{facility_id}/households/stats/` counts the same households for the status tabs. It returns `total`, `verified`, `not_verified` and `not_visited`, and `areas` with the same counts per owning organization, including its `organization` UUID and `name`. Areas are sorted by name. A household tagged both **Address verified** and **Visited, not verified** counts as verified.
+
 ## API
 
 All paths are relative to `/api/care_tn/organizations/{organization_id}/households/`. Every path identifier is a Care UUID. The collection lists households owned directly by the selected organization.
@@ -108,9 +110,9 @@ All paths are relative to `/api/care_tn/organizations/{organization_id}/househol
 | POST | `lookup-ration-card/` | Preview a PDS household using its 12-digit ration card number |
 | POST | `import-pds/` | Save the reviewed PDS household and its members together (`import-aadhaar/` also remains available) |
 
-The list endpoints accept `limit` and `offset` and return `{"count": ..., "results": [...]}`. Household records contain `id`, `organization`, `facility`, `address`, the PDS details below, `family_head`, `tags`, `latitude` and `longitude`. The `facility` is a Care facility UUID or `null`. The API returns it but does not change it. Scripts set `Household.facility` directly. Patient summaries contain `id`, `name`, `gender`, `year_of_birth` and the PDS `relationship` when available.
+The list endpoints accept `limit` and `offset` and return `{"count": ..., "results": [...]}`. Household records contain `id`, `organization`, `facility`, `address`, the PDS details below, `family_head`, `tags`, `latitude`, `longitude`, `modified_date` and `updated_by`. The `facility` is a Care facility UUID or `null`. `updated_by` is the last staff user to save the household, with `id`, `username`, `first_name` and `last_name`, or `null`. The API returns it but does not change it. Scripts set `Household.facility` directly. Patient summaries contain `id`, `name`, `gender`, `year_of_birth` and the PDS `relationship` when available.
 
-The household list also accepts `address` for case-insensitive address search and `visit_status` with `not_visited`, `not_verified`, or `verified`. Search and status filters apply before pagination within the selected organization. Households with both visit tags count as verified in lists and stats.
+The household list also accepts `address` for case-insensitive address search and `visit_status` with `not_visited`, `not_verified`, or `verified`. Search and status filters apply before pagination within the selected organization. `ordering` sorts by `address` or `modified_date`, with a `-` prefix for descending. The default is the most recently created household first. Households with both visit tags count as verified in lists and stats.
 
 Membership writes take no request body and can be retried. Adding a patient who is unavailable to the caller returns 404. Removing an absent or invisible member returns 204.
 
