@@ -10,10 +10,13 @@ class Command(BaseCommand):
     def handle(self, *args, **options):
         try:
             with transaction.atomic():
-                config, created = ensure_smart_card_config()
+                config, action = ensure_smart_card_config()
         except ValueError as error:
             raise CommandError(str(error)) from error
-        action = "Created" if created else "Already exists:"
         self.stdout.write(
-            f"{action} smart card identifier ({SMART_CARD_SYSTEM}) {config.external_id}"
+            f"Smart card identifier ({SMART_CARD_SYSTEM}) {config.external_id}: {action}"
         )
+        if action == "updated":
+            self.stdout.write(
+                "Restart the Care API processes: they cache identifier configurations."
+            )

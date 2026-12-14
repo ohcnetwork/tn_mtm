@@ -25,15 +25,16 @@ def smart_card_definition():
         use=PatientIdentifierUse.secondary,
         description=(
             "Tamil Nadu PDS smart card (family ration card) number. "
-            "Every member of the family shares it. Maintained by PDS imports."
+            "Every member of the family shares it. PDS imports overwrite edits."
         ),
         system=SMART_CARD_SYSTEM,
         required=False,
         unique=False,
         regex=r"^[0-9]{12}$",
         display="Smart card (PDS)",
-        # Imports keep it current, so Care does not let users edit it.
-        auto_maintained=True,
+        # Care's frontend hides auto-maintained identifiers on the patient, so this
+        # one is not auto-maintained. Staff can edit it; the next import restores it.
+        auto_maintained=False,
         retrieve_config=PatientIdentifierRetrieveConfig(),
     ).model_dump(mode="json")
 
@@ -53,21 +54,31 @@ def smart_card_config():
 
 
 def ensure_smart_card_config():
-    """Create the configuration if needed. Returns (config, created)."""
+    """Create the configuration or bring it up to date.
+
+    Returns (config, action) where action is "created", "updated" or "unchanged".
+    Care caches configurations in each API process, so restart the API after an
+    update.
+    """
     existing = list(smart_card_configs()[:2])
     if len(existing) > 1:
         msg = "More than one smart card identifier configuration exists."
         raise ValueError(msg)
-    if existing:
-        config = existing[0]
-        if config.status != PatientIdentifierStatus.active.value:
-            msg = f"The smart card identifier configuration is {config.status}."
-            raise ValueError(msg)
-        return config, False
-    config = PatientIdentifierConfig.objects.create(
-        status=PatientIdentifierStatus.active.value, config=smart_card_definition()
-    )
-    return config, True
+    definition = smart_card_definition()
+    if not existing:
+        config = PatientIdentifierConfig.objects.create(
+            status=PatientIdentifierStatus.active.value, config=definition
+        )
+        return config, "created"
+    config = existing[0]
+    if config.status != PatientIdentifierStatus.active.value:
+        msg = f"The smart card identifier configuration is {config.status}."
+        raise ValueError(msg)
+    if config.config == definition:
+        return config, "unchanged"
+    config.config = definition
+    config.save(update_fields=["config", "modified_date"])
+    return config, "updated"
 
 
 def set_smart_card(patient_ids, card_number, config, user):
