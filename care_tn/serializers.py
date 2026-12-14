@@ -9,6 +9,7 @@ from care.users.models import User
 from care_tn.household_status import VISIT_STATUSES
 from care_tn.models import (
     HOUSEHOLD_TAG_MAX_LENGTH,
+    FacilityRationShop,
     Household,
     HouseholdTag,
     PatientPrimaryFacility,
@@ -301,3 +302,36 @@ class PatientPrimaryFacilityListFilterSerializer(serializers.Serializer):
     patient = serializers.UUIDField(required=False)
     tags = serializers.ListField(child=serializers.UUIDField(), required=False)
     tags_behavior = serializers.ChoiceField(choices=("any", "all"), default="any")
+
+
+class FacilityRationShopSerializer(serializers.ModelSerializer):
+    id = serializers.UUIDField(source="external_id", read_only=True)
+    facility = serializers.UUIDField(source="facility.external_id", read_only=True)
+    facility_slug = serializers.SerializerMethodField()
+    facility_name = serializers.CharField(source="facility.name", read_only=True)
+    ration_shop_code = serializers.CharField(source="ration_shop.code", read_only=True)
+    households = serializers.IntegerField(read_only=True)
+    last_household_update = serializers.DateTimeField(read_only=True, allow_null=True)
+
+    class Meta:
+        model = FacilityRationShop
+        fields = (
+            "id",
+            "facility",
+            "facility_slug",
+            "facility_name",
+            "ration_shop_code",
+            "households",
+            "last_household_update",
+            "modified_date",
+        )
+        read_only_fields = fields
+
+    def get_facility_slug(self, link) -> str | None:
+        core = (link.facility.extensions or {}).get("core")
+        return core.get("slug") if isinstance(core, dict) else None
+
+
+class FacilityRationShopFilterSerializer(serializers.Serializer):
+    facility = serializers.CharField(required=False, help_text="Facility UUID or slug")
+    ration_shop_code = serializers.CharField(required=False)

@@ -194,3 +194,56 @@ class PatientPrimaryFacility(models.Model):
 
     def __str__(self):
         return f"Patient {self.patient_id}, facility {self.facility_id}"
+
+
+RATION_SHOP_CODE_MAX_LENGTH = 20
+
+
+def normalize_shop_code(code):
+    return "".join((code or "").split()).upper()
+
+
+class RationShop(models.Model):
+    """A PDS ration shop, identified by its Civil Supplies shop code."""
+
+    code = models.CharField(max_length=RATION_SHOP_CODE_MAX_LENGTH, unique=True)
+    facilities = models.ManyToManyField(
+        "facility.Facility", through="FacilityRationShop", related_name="+"
+    )
+    created_date = models.DateTimeField(auto_now_add=True)
+    modified_date = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ("code",)
+
+    def __str__(self):
+        return self.code
+
+
+class FacilityRationShop(models.Model):
+    """A ration shop whose families a facility (an HSC) serves.
+
+    Imports link a household to a facility only through a shop mapped to it.
+    """
+
+    external_id = models.UUIDField(default=uuid4, unique=True, editable=False)
+    facility = models.ForeignKey(
+        "facility.Facility", on_delete=models.CASCADE, related_name="+"
+    )
+    ration_shop = models.ForeignKey(
+        RationShop, on_delete=models.CASCADE, related_name="facility_links"
+    )
+    created_date = models.DateTimeField(auto_now_add=True)
+    modified_date = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ("facility_id", "ration_shop__code")
+        constraints = [
+            models.UniqueConstraint(
+                fields=["facility", "ration_shop"],
+                name="tn_facility_ration_shop_unique",
+            ),
+        ]
+
+    def __str__(self):
+        return f"Facility {self.facility_id}, shop {self.ration_shop_id}"

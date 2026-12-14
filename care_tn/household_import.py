@@ -34,6 +34,7 @@ from care_tn.models import (
     PatientPrimaryFacility,
     PDSHouseholdMember,
     normalize_household_tag,
+    normalize_shop_code,
     refresh_family_head,
 )
 from care_tn.pds_households import (
@@ -54,6 +55,7 @@ from care_tn.pds_import import (
 )
 from care_tn.permissions import HouseholdPermissions
 from care_tn.provider_errors import HouseholdProviderUnavailable
+from care_tn.ration_shops import facility_shops
 from care_tn.serializers import HouseholdSerializer
 
 MAX_BATCH = 200
@@ -142,6 +144,9 @@ class ImportHouseholdSerializer(serializers.Serializer):
     members = ImportMemberSerializer(
         many=True, allow_empty=False, max_length=MAX_MEMBERS
     )
+
+    def validate_ration_shop_code(self, value):
+        return normalize_shop_code(value)
 
 
 class HouseholdImportRequestSerializer(serializers.Serializer):
@@ -312,6 +317,7 @@ class HouseholdImporter:
         self.organizations = {}
         self.facilities = {}
         self.access = {}
+        self.shops = {}
 
     def run(self, items):
         if not self.dry_run:
@@ -340,6 +346,26 @@ class HouseholdImporter:
             raise ItemError("invalid", {"facility": ["Unknown or ambiguous facility."]})
         return facility
 
+    def check_ration_shop(self, facility, code):
+        # A household joins a facility only through a shop that facility serves.
+        if facility.pk not in self.shops:
+            self.shops[facility.pk] = facility_shops(facility)
+        shops = self.shops[facility.pk]
+        if not code:
+            raise ItemError(
+                "invalid",
+                {"ration_shop_code": ["Required to link the household to a facility."]},
+            )
+        if code not in shops:
+            raise ItemError(
+                "invalid",
+                {
+                    "ration_shop_code": [
+                        f"Shop {code} is not mapped to {facility.name}."
+                    ]
+                },
+            )
+
     def check_access(self, organization):
         if organization.pk not in self.access:
             self.access[organization.pk] = has_import_access(self.user, organization)
@@ -361,6 +387,8 @@ class HouseholdImporter:
             facility = UNSET
             if "facility" in item:
                 facility = item["facility"] and self.facility(item["facility"])
+            if facility is not UNSET and facility is not None:
+                self.check_ration_shop(facility, item.get("ration_shop_code", ""))
             family_key, member_keys, members = self.prepare_members(item)
             return self.save(
                 ref, item, organization, facility, family_key, member_keys, members

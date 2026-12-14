@@ -259,7 +259,7 @@ Each household is processed and committed on its own, so one failure does not af
 | `busy` | Another patient registration held Care's patient creation lock for over 10 seconds, or a concurrent import created the same family. Retry the household |
 | `error` | A database constraint failed. The `detail` names the constraint. Retrying sends it again |
 
-Households are identified by the keyed hash of the card number, like the PDS lookup screens. A later ration-card lookup in the UI updates the imported household instead of creating another. Members are identified by name and date of birth within the family, and a member without a valid contact number uses the family's first valid number. Aadhaar is never stored. The bulk import records the smart card number on each member as the **Smart card (PDS)** instance identifier. Anyone who can view the patient can see it. The household keeps only the keyed hash, and the PDS lookup screens do not set the identifier. Existing patients keep their details; only the PDS member's relationship and Tamil name are updated. Tags are added and never removed. Supplied PDS details replace the stored ones. Omitting `facility` keeps the household's facility and `null` clears it. Members get the household's facility as their primary facility.
+Households are identified by the keyed hash of the card number, like the PDS lookup screens. A later ration-card lookup in the UI updates the imported household instead of creating another. Members are identified by name and date of birth within the family, and a member without a valid contact number uses the family's first valid number. Aadhaar is never stored. The bulk import records the smart card number on each member as the **Smart card (PDS)** instance identifier. Anyone who can view the patient can see it. The household keeps only the keyed hash, and the PDS lookup screens do not set the identifier. Existing patients keep their details; only the PDS member's relationship and Tamil name are updated. Tags are added and never removed. Supplied PDS details replace the stored ones. Omitting `facility` keeps the household's facility and `null` clears it. A household can be linked to a facility only through its `ration_shop_code`, which must be mapped to that facility in the HSC ration shop lookup. Otherwise the household is `invalid`. Members get the household's facility as their primary facility.
 
 The caller needs `can_import_tn_households`, `can_create_patient` and `can_list_patients` in each target organization or an ancestor. `sync_permissions_roles` grants the import permission to **Administrator**. `PDS_IDENTITY_KEY` must be set and the smart card identifier must exist, or the endpoint returns 503. Use the same key the instance's PDS lookups use.
 
@@ -271,14 +271,28 @@ The caller needs `can_import_tn_households`, `can_create_patient` and `can_list_
 
 Households store the PDS `village_name`, `taluk_name`, `district_name` and `ration_shop_code`. `family_head` is the Care UUID of the member whose PDS relationship is **Family Head**, or `null` when the card names none. Care recalculates it whenever an import or membership change alters the members. Each PDS member stores its `relationship` and `name_tamil`. The household API returns these fields read-only, and the household patient list adds `name_tamil`. The PDS lookup screens save the same details. A relationship of `NULL` from PDS is stored as blank.
 
+### HSC ration shop lookup
+
+`care_tn.FacilityRationShop` is a through table between Care facilities and `care_tn.RationShop` codes. It records which ration shops each HSC serves. One shop can serve more than one HSC. The plug does not bundle the lookup. Generate it with `care_import.py shops` in the PDS workspace, which derives it from the pilot's PDS Shop Mapping sheet. For Annagramam that gives 76 links between the 29 HSCs and 72 shops. The urban Nellikuppam sectors are not facilities and have no links.
+
+```sh
+python manage.py import_tn_ration_shops --csv hsc_ration_shops.csv --dry-run
+python manage.py import_tn_ration_shops --csv hsc_ration_shops.csv
+```
+
+The CSV has `facility_slug` and `ration_shop_code` columns. Shop codes are stored in upper case. Loading creates missing shops and links and reports existing links as unchanged, so reruns are safe. `--prune` also deletes links of the listed facilities that the file no longer has. Links of other facilities are never touched. Run `import_tn_facilities` first.
+
+`GET /api/care_tn/ration-shops/` lists the links with each one's `facility`, `facility_slug`, `facility_name`, `ration_shop_code`, the number of `households` linked to that facility with that shop code, and `last_household_update`. Filter with `facility` (UUID or slug) and `ration_shop_code`. Use the household counts to see which HSCs and shops are already imported. The endpoint is read-only and needs the same access as the bulk import.
+
 ### Set up a new instance
 
 1. Install the plug, then run `python manage.py migrate` and `python manage.py sync_permissions_roles`.
 2. Set a stable `PDS_IDENTITY_KEY` of at least 32 characters and restart the API.
 3. Load the LGD tree: `python manage.py import_tn_lsg`. If Care's own Tamil Nadu tree is already present, add `--adopt-root` with its UUID.
 4. Create the facilities: `python manage.py import_tn_facilities --created-by USERNAME`.
-5. Create the smart card identifier: `python manage.py create_tn_patient_identifiers`.
-6. From the PDS workspace, run `care_import.py check`, then `care_import.py push` for a dry run, then `care_import.py push --apply`.
+5. Load the HSC ration shop lookup: `python manage.py import_tn_ration_shops --csv hsc_ration_shops.csv`, using the file from `care_import.py shops`.
+6. Create the smart card identifier: `python manage.py create_tn_patient_identifiers`.
+7. From the PDS workspace, run `care_import.py check`, then `care_import.py push` for a dry run, then `care_import.py push --apply`. Add `--facility SLUG` to import one HSC at a time, and use `care_import.py status` to compare imported households with the bundle per HSC and shop.
 
 ## Patient primary facility
 

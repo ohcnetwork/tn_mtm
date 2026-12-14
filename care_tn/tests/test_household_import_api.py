@@ -23,7 +23,9 @@ from care_tn.models import (
     Household,
     HouseholdTag,
     PatientPrimaryFacility,
+    FacilityRationShop,
     PDSHouseholdMember,
+    RationShop,
 )
 from care_tn.pds_households import PDSHousehold, PDSMember
 from care_tn.pds_import import create_pds_preview, preview_key, save_pds_preview
@@ -104,6 +106,13 @@ class HouseholdImportAPITests(APITestCase):
         )
         cls.facility = cls.make_facility("HSC A", "tn-test-hsc-a")
         cls.other_facility = cls.make_facility("HSC B", "tn-test-hsc-b")
+        for facility, code in (
+            (cls.facility, "16XX001PN"),
+            (cls.other_facility, "16XX002PN"),
+        ):
+            FacilityRationShop.objects.create(
+                facility=facility, ration_shop=RationShop.objects.create(code=code)
+            )
         cls.grant(cls.staff, cls.district, *IMPORT_PERMISSIONS)
         cls.grant(cls.outsider, cls.district, "can_manage_tn_households")
         cls.smart_card, _ = ensure_smart_card_config()
@@ -435,6 +444,39 @@ class HouseholdImportAPITests(APITestCase):
             [result] = self.apply([household_payload()])
         self.assertEqual(result["status"], "busy")
         self.assertFalse(Household.objects.exists())
+
+    def test_facility_link_requires_a_mapped_shop(self):
+        results = self.apply(
+            [
+                household_payload("other-hsc-shop", ration_shop_code="16xx002pn"),
+                household_payload("no-shop", card="000111222340", ration_shop_code=""),
+                household_payload(
+                    "no-facility",
+                    card="000111222341",
+                    facility=None,
+                    ration_shop_code="16XX009PN",
+                ),
+            ]
+        )
+        self.assertEqual(
+            {item["ref"]: item["status"] for item in results},
+            {
+                "other-hsc-shop": "invalid",
+                "no-shop": "invalid",
+                "no-facility": "created",
+            },
+        )
+        response = self.client.get(
+            reverse("tn-ration-shop-list"), {"facility": "tn-test-hsc-b"}
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertEqual(
+            [
+                (row["ration_shop_code"], row["households"])
+                for row in response.data["results"]
+            ],
+            [("16XX002PN", 0)],
+        )
 
     def test_batch_limits(self):
         response = self.post([household_payload()] * 201)
