@@ -180,19 +180,6 @@ class PatientPrimaryFacility(models.Model):
     created_date = models.DateTimeField(auto_now_add=True)
     modified_date = models.DateTimeField(auto_now=True)
 
-    @property
-    def tag_names(self):
-        from care.emr.tagging.base import (
-            PatientFacilityTagManager,
-            PatientInstanceTagManager,
-        )
-
-        tags = [
-            *PatientInstanceTagManager().render_tags(self.patient),
-            *PatientFacilityTagManager(self.facility).render_tags(self.patient),
-        ]
-        return sorted(tag["display"] for tag in tags)
-
     class Meta:
         ordering = ("-modified_date", "-id")
 

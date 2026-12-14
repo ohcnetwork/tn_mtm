@@ -165,7 +165,8 @@ class PrimaryFacilityAPITests(APITestCase):
                     "year_of_birth": 1990,
                 },
                 "facility": str(self.facility.external_id),
-                "tags": [],
+                "instance_tags": [],
+                "facility_tags": [],
             },
         )
         self.assert_people({}, self.patient, self.elsewhere)
@@ -195,7 +196,15 @@ class PrimaryFacilityAPITests(APITestCase):
         [person] = self.assert_people(
             {**facility, "tags": self.facility_tag.external_id}, self.patient
         )
-        self.assertEqual(person["tags"], ["Follow-up", "Visited"])
+        self.assertEqual(
+            [tag["display"] for tag in person["instance_tags"]], ["Follow-up"]
+        )
+        self.assertEqual(
+            [tag["display"] for tag in person["facility_tags"]], ["Visited"]
+        )
+        self.assertEqual(
+            str(person["facility_tags"][0]["id"]), str(self.facility_tag.external_id)
+        )
         self.assert_people({**facility, "tags": both}, self.patient, self.hidden)
         self.assert_people(
             {**facility, "tags": both, "tags_behavior": "all"}, self.patient
