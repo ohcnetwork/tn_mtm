@@ -25,7 +25,12 @@ from care.emr.resources.patient_identifier.default_expression_evaluator import (
     evaluate_patient_instance_default_values,
 )
 from care.security.authorization import AuthorizationController
-from care_tn.models import Household, PDSHouseholdMember, patients_in_organization
+from care_tn.models import (
+    Household,
+    PDSHouseholdMember,
+    patients_in_organization,
+    refresh_family_head,
+)
 from care_tn.pds_households import (
     MIN_BIRTH_YEAR,
     PDSLookupError,
@@ -82,15 +87,60 @@ def preview_key(token):
     return f"care_tn:pds-preview:{token}"
 
 
+PDS_DETAIL_FIELDS = ("village_name", "taluk_name", "district_name", "ration_shop_code")
+
+
+def pds_details(**values):
+    """Household details from PDS, limited to the model's field lengths."""
+    details = {}
+    for field in PDS_DETAIL_FIELDS:
+        value = (values.get(field) or "").strip()
+        limit = Household._meta.get_field(field).max_length  # noqa: SLF001
+        details[field] = value if len(value) <= limit else ""
+    return details
+
+
+def apply_pds_details(household, details):
+    """Set the PDS details that changed. Returns the changed field names."""
+    changed = [
+        field
+        for field in PDS_DETAIL_FIELDS
+        if field in details and getattr(household, field) != details[field]
+    ]
+    for field in changed:
+        setattr(household, field, details[field])
+    if changed:
+        household.save(update_fields=[*changed, "modified_date"])
+    return changed
+
+
+def identity_secret():
+    secret = os.getenv("PDS_IDENTITY_KEY", "")
+    if len(secret) < MIN_IDENTITY_KEY_LENGTH:
+        raise HouseholdProviderUnavailable("PDS", ProviderFailure.CONFIGURATION)
+    return secret
+
+
+def family_source_key(card_number, secret):
+    return source_key("family", canonical(card_number), secret)
+
+
+def member_source_key(family_key, source_reference, name, date_of_birth, secret):
+    # Ration-card lookups and bulk imports have no Aadhaar reference (None).
+    return source_key(
+        "member",
+        (family_key, source_reference, canonical(name), str(date_of_birth or "")),
+        secret,
+    )
+
+
 @sensitive_variables(
     "aadhaar", "ration_card_number", "family", "members", "stored", "secret"
 )
 def create_pds_preview(
     organization, user, *, aadhaar=None, ration_card_number=None, household_id=None
 ):
-    secret = os.getenv("PDS_IDENTITY_KEY", "")
-    if len(secret) < MIN_IDENTITY_KEY_LENGTH:
-        raise HouseholdProviderUnavailable("PDS", ProviderFailure.CONFIGURATION)
+    secret = identity_secret()
     if household_id is not None:
         get_object_or_404(
             Household, organization=organization, external_id=household_id
@@ -101,16 +151,13 @@ def create_pds_preview(
         if aadhaar is not None
         else fetch_pds_household_by_ration_card(ration_card_number)
     )
-    family_key = source_key("family", canonical(family.card_number), secret)
+    family_key = family_source_key(family.card_number, secret)
     member_keys = [
-        source_key(
-            "member",
-            (
-                family_key,
-                member.source_reference,
-                canonical(member.name),
-                str(member.date_of_birth or ""),
-            ),
+        member_source_key(
+            family_key,
+            member.source_reference,
+            member.name,
+            member.date_of_birth,
             secret,
         )
         for member in family.members
@@ -128,6 +175,7 @@ def create_pds_preview(
             "date_of_birth": member.date_of_birth,
             "phone_number": phone or shared_phone,
             "relationship": member.relationship or "",
+            "name_tamil": member.name_tamil or "",
         }
         for member, phone in zip(family.members, phones, strict=True)
     ]
@@ -146,6 +194,12 @@ def create_pds_preview(
             family.pincode,
         ),
         "address": family.address,
+        "details": pds_details(
+            village_name=family.village,
+            taluk_name=family.taluk,
+            district_name=family.district,
+            ration_shop_code=family.ration_shop_code,
+        ),
         "members": members,
     }
     if not cache.add(preview_key(token), stored, timeout=PREVIEW_TTL):
@@ -241,6 +295,13 @@ def patient_details(name, birth_date, phone):
 
 
 def save_members(household, organization, user, member_keys, members, pincode):
+    """Link each member to the household, creating patients when needed.
+
+    Returns counts of `created` patients, `matched` existing patients newly
+    linked to the PDS member, `existing` members already linked and
+    `member_updated` members whose relationship or Tamil name changed.
+    """
+    counts = Counter()
     source_members = {
         entry.source_key: entry
         for entry in PDSHouseholdMember.objects.filter(household=household)
@@ -282,16 +343,27 @@ def save_members(household, organization, user, member_keys, members, pincode):
                 raise PDSImportConflict(
                     "An existing PDS member is unavailable in this organization."
                 )
+            changed = []
             if member["relationship"] and source.relationship != member["relationship"]:
                 source.relationship = member["relationship"]
-                source.save(update_fields=["relationship"])
+                changed.append("relationship")
+            name_tamil = member.get("name_tamil") or ""
+            if name_tamil and source.name_tamil != name_tamil:
+                source.name_tamil = name_tamil
+                changed.append("name_tamil")
+            if changed:
+                source.save(update_fields=changed)
+                counts["member_updated"] += 1
+            counts["existing"] += 1
             imported_ids.append(source.patient_id)
             continue
 
         matches = existing.get(details, [])
         if len(matches) == 1 and incoming_counts[details] == 1:
             patient = matches[0]
+            counts["matched"] += 1
         else:
+            counts["created"] += 1
             patient = Patient.objects.create(
                 name=member["name"],
                 gender=member["gender"],
@@ -313,9 +385,11 @@ def save_members(household, organization, user, member_keys, members, pincode):
             patient=patient,
             source_key=key,
             relationship=member["relationship"],
+            name_tamil=member.get("name_tamil") or "",
         )
         imported_ids.append(patient.pk)
     household.patients.add(*imported_ids)
+    return counts
 
 
 def save_pds_preview(organization, user, preview, data):
@@ -349,6 +423,8 @@ def save_pds_preview(organization, user, preview, data):
                 pds_family_key=preview["family_key"], updated_by=user
             )
 
+        # Previews cached before PDS details were stored have none.
+        apply_pds_details(household, preview.get("details", {}))
         save_members(
             household,
             organization,
@@ -357,4 +433,5 @@ def save_pds_preview(organization, user, preview, data):
             members,
             int(pincode) if pincode is not None else None,
         )
+        refresh_family_head(household)
         return household

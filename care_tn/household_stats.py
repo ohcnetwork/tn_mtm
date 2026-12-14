@@ -82,3 +82,33 @@ def household_stats(organizations):
                 summary["not_verified"] += visited - verified
                 summary["not_visited"] += total - visited
     return list(results.values())
+
+
+def facility_household_stats(households):
+    totals = {"total": 0, "verified": 0, "not_verified": 0, "not_visited": 0}
+    areas = []
+    per_area = (
+        households.order_by("organization__name")
+        .values_list("organization__external_id", "organization__name")
+        .annotate(
+            total=Count("pk"),
+            verified=Count("pk", filter=visit_tag_matches(VERIFIED)),
+            visited=Count(
+                "pk",
+                filter=visit_tag_matches(VERIFIED, VISITED_NOT_VERIFIED),
+            ),
+        )
+    )
+    for organization, name, total, verified, visited in per_area:
+        area = {
+            "organization": organization,
+            "name": name,
+            "total": total,
+            "verified": verified,
+            "not_verified": visited - verified,
+            "not_visited": total - visited,
+        }
+        areas.append(area)
+        for key in totals:
+            totals[key] += area[key]
+    return {**totals, "areas": areas}

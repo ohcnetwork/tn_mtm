@@ -1,4 +1,5 @@
 from unicodedata import normalize
+from uuid import uuid4
 
 from django.db import models
 
@@ -24,6 +25,30 @@ def patients_in_organization(patients, organization_id):
         | models.Q(geo_organization__parent_cache__contains=[organization_id])
     )
     return patients.filter(geographic_membership | models.Exists(assignments))
+
+
+FAMILY_HEAD = "family head"
+
+
+def is_family_head(relationship):
+    return normalize("NFC", relationship or "").strip().casefold() == FAMILY_HEAD
+
+
+def refresh_family_head(household):
+    """Recompute the household's cached family head from PDS member relationships."""
+    heads = [
+        member.patient_id
+        for member in PDSHouseholdMember.objects.filter(
+            household=household, patient__in=household.patients.all()
+        ).order_by("pk")
+        if is_family_head(member.relationship)
+    ]
+    head_id = heads[0] if heads else None
+    if household.family_head_id != head_id:
+        household.family_head_id = head_id
+        household.save(update_fields=["family_head", "modified_date"])
+        return True
+    return False
 
 
 class HouseholdTag(models.Model):
@@ -52,7 +77,27 @@ class Household(EMRBaseModel):
         on_delete=models.CASCADE,
         related_name="+",
     )
+    facility = models.ForeignKey(
+        "facility.Facility",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="+",
+    )
     address = models.TextField()
+    # PDS details kept as supplied by the source, for display and filtering.
+    village_name = models.CharField(max_length=200, blank=True, default="")
+    taluk_name = models.CharField(max_length=200, blank=True, default="")
+    district_name = models.CharField(max_length=200, blank=True, default="")
+    ration_shop_code = models.CharField(max_length=20, blank=True, default="")
+    # Cached from the member whose PDS relationship is "Family Head".
+    family_head = models.ForeignKey(
+        "emr.Patient",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="+",
+    )
     latitude = models.DecimalField(
         max_digits=22, decimal_places=16, null=True, blank=True
     )
@@ -104,6 +149,7 @@ class PDSHouseholdMember(models.Model):
     )
     source_key = models.CharField(max_length=64, editable=False)
     relationship = models.CharField(max_length=100, blank=True)
+    name_tamil = models.CharField(max_length=200, blank=True, default="")
 
     class Meta:
         constraints = [
@@ -115,3 +161,36 @@ class PDSHouseholdMember(models.Model):
 
     def __str__(self):
         return f"Household {self.household_id}, patient {self.patient_id}"
+
+
+class PatientPrimaryFacility(models.Model):
+    """The facility a patient primarily belongs to. Set outside the plug's API."""
+
+    external_id = models.UUIDField(default=uuid4, unique=True, editable=False)
+    patient = models.OneToOneField(
+        "emr.Patient", on_delete=models.CASCADE, related_name="+"
+    )
+    facility = models.ForeignKey(
+        "facility.Facility", on_delete=models.CASCADE, related_name="+"
+    )
+    created_date = models.DateTimeField(auto_now_add=True)
+    modified_date = models.DateTimeField(auto_now=True)
+
+    @property
+    def tag_names(self):
+        from care.emr.tagging.base import (
+            PatientFacilityTagManager,
+            PatientInstanceTagManager,
+        )
+
+        tags = [
+            *PatientInstanceTagManager().render_tags(self.patient),
+            *PatientFacilityTagManager(self.facility).render_tags(self.patient),
+        ]
+        return sorted(tag["display"] for tag in tags)
+
+    class Meta:
+        ordering = ("-modified_date", "-id")
+
+    def __str__(self):
+        return f"Patient {self.patient_id}, facility {self.facility_id}"

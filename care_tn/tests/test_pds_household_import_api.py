@@ -2,7 +2,7 @@ import os
 from dataclasses import replace
 from datetime import date
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 from uuid import uuid4
 
 from django.urls import reverse
@@ -382,6 +382,7 @@ class PDSHouseholdImportAPITests(APITestCase):
                     "date_of_birth": "1990-06-20",
                     "phone_number": "+919876543210",
                     "relationship": "Head",
+                    "name_tamil": "",
                 },
                 {
                     "name": "Example Child",
@@ -389,6 +390,7 @@ class PDSHouseholdImportAPITests(APITestCase):
                     "date_of_birth": "2012-12-25",
                     "phone_number": "+919876543210",
                     "relationship": "Son",
+                    "name_tamil": "",
                 },
             ],
         )
@@ -430,8 +432,10 @@ class PDSHouseholdImportAPITests(APITestCase):
         original = self.apply(token, **body)
         self.assertEqual(original.status_code, status.HTTP_200_OK, original.data)
 
-        self.assertEqual(self.apply(token, **body).data, original.data)
-        self.assertEqual(self.apply(self.preview_token()).data, original.data)
+        # Each confirmation saves the household again, so only the time changes.
+        unchanged = {**original.data, "modified_date": ANY}
+        self.assertEqual(self.apply(token, **body).data, unchanged)
+        self.assertEqual(self.apply(self.preview_token()).data, unchanged)
         self.assertEqual(self.fetch.call_count, 2)
         self.assertEqual(Household.objects.count(), 1)
         self.assertEqual(Patient.objects.count(), 2)

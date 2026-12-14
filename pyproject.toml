@@ -5,10 +5,10 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "care_tn"
 version = "0.1.0"
-description = "Household management for Care deployments in Tamil Nadu"
+description = "Tamil Nadu local government, facility imports and household management for Care"
 readme = "README.md"
 requires-python = ">=3.13"
-dependencies = ["Django", "djangorestframework", "drf-spectacular", "PyJWT>=2", "requests"]
+dependencies = ["Django", "djangorestframework", "drf-spectacular", "jsonschema", "PyJWT>=2", "requests"]
 
 [tool.setuptools.packages.find]
 include = ["care_tn", "care_tn.*"]

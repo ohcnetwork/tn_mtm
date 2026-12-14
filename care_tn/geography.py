@@ -11,11 +11,10 @@ from django.db.models import Q
 from django.utils import timezone
 
 CSV_FIELDS = ("key", "parent_key", "name", "kind", "ward_number", "source_metadata")
-ROOT_KEY = "tn"
-STATE_NAME = "Tamil Nadu"
+LSG_ROOT = ("lgd:state:33", "LSGD")
 SOURCE_FIELD = "care_tn_geography"
 BATCH_SIZE = 500
-IMPORT_LOCK_ID = 0x43415245544E4745
+ROOTS_LOCK_ID = 0x43415245544E4F52
 NAME_MAX_LENGTH = Organization._meta.get_field("name").max_length  # noqa: SLF001
 PARENT_KINDS = {
     "district": {"state"},
@@ -25,24 +24,6 @@ PARENT_KINDS = {
     "municipality": {"district"},
     "corporation": {"district"},
     "ward": {"town_panchayat", "municipality", "corporation", "grama_panchayat"},
-    "locality": {"town_panchayat", "municipality", "corporation", "ward"},
-    "habitation": {
-        "grama_panchayat",
-        "town_panchayat",
-        "municipality",
-        "corporation",
-        "ward",
-        "locality",
-    },
-    "street": {
-        "grama_panchayat",
-        "town_panchayat",
-        "municipality",
-        "corporation",
-        "ward",
-        "locality",
-        "habitation",
-    },
 }
 
 
@@ -67,6 +48,8 @@ class Geography:
 def read_geography(path):
     geography = Geography()
     locations = {}
+    ward_numbers = set()
+    ward_codes = set()
     try:
         with path.open(encoding="utf-8-sig", newline="") as file:
             reader = csv.DictReader(file, strict=True)
@@ -76,6 +59,15 @@ def read_geography(path):
             for row in reader:
                 try:
                     location = parse_location(row, locations)
+                    if location.kind == "ward":
+                        identity = (location.parent_key, location.ward_number)
+                        if identity in ward_numbers:
+                            raise ValueError(f"duplicate ward number {identity}")
+                        ward_numbers.add(identity)
+                        for code in location.source_metadata["lgd_ward_codes"]:
+                            if code in ward_codes:
+                                raise ValueError(f"duplicate LGD ward code {code}")
+                            ward_codes.add(code)
                 except ValueError as error:
                     msg = f"{path}:{reader.line_num}: {error}"
                     raise CommandError(msg) from error
@@ -106,8 +98,8 @@ def parse_location(row, locations):
         msg = f"invalid organization name for {key!r}"
         raise ValueError(msg)
     if not parent_key:
-        if (key, name, kind) != (ROOT_KEY, STATE_NAME, "state"):
-            msg = f"{key!r} has no parent and is not the Tamil Nadu root"
+        if (key, name) != LSG_ROOT or kind != "state":
+            msg = f"{key!r} has no parent and is not the LSGD root"
             raise ValueError(msg)
         depth = 0
     else:
@@ -130,6 +122,19 @@ def parse_location(row, locations):
     if not isinstance(source_metadata, dict):
         msg = f"source_metadata must be a JSON object for {key!r}"
         raise ValueError(msg)
+    namespace = kind if kind in {"state", "district", "ward"} else "body"
+    if kind == "ward":
+        codes = source_metadata.get("lgd_ward_codes")
+        if not isinstance(codes, list) or not codes:
+            raise ValueError(f"missing LGD ward codes at {key!r}")
+    else:
+        codes = [source_metadata.get("lgd_code")]
+    if not all(
+        isinstance(code, str) and code.isascii() and code.isdecimal() for code in codes
+    ):
+        raise ValueError(f"invalid LGD codes at {key!r}")
+    if key != f"lgd:{namespace}:{codes[0]}":
+        raise ValueError(f"LGD source key does not match codes at {key!r}")
 
     return Location(key, parent_key, name, kind, ward_number, source_metadata, depth)
 
@@ -140,6 +145,8 @@ def organization_metadata(location, child_kinds):
         "govt_org_type": location.kind,
         SOURCE_FIELD: {"key": location.key, "source": location.source_metadata},
     }
+    if location.key == LSG_ROOT[0]:
+        metadata["care_tn_hierarchy"] = "lsgd"
     if child_kinds and location.kind == "district":
         metadata["govt_org_children_type"] = "local_body"
     elif len(child_kinds) == 1:
@@ -153,7 +160,7 @@ def imported_organizations():
     # Include soft-deleted locations in the identity check.
     locations = Organization._base_manager.filter(  # noqa: SLF001
         org_type="govt",
-        metadata__care_tn_geography__has_key="key",
+        metadata__care_tn_geography__key__startswith="lgd:",
     ).values_list("metadata__care_tn_geography__key", "pk", "parent_id")
     keys = {}
     for key, pk, parent_id in locations.iterator(chunk_size=BATCH_SIZE):
@@ -178,14 +185,26 @@ def existing_organizations(batch, parents, keys):
         "has_children",
     )
     if batch[0].depth == 0:
-        root_match = Q(name__iexact=STATE_NAME)
-        if ROOT_KEY in keys:
-            root_match |= Q(pk=keys[ROOT_KEY][0])
+        root = batch[0]
+        root_match = Q(name__iexact=root.name) | Q(metadata__care_tn_hierarchy="lsgd")
+        if root.key in keys:
+            root_match |= Q(pk=keys[root.key][0])
         organizations = organizations.filter(root_match, parent__isnull=True)
-    else:
-        organizations = organizations.filter(
-            parent_id__in={parents[location.parent_key].pk for location in batch}
-        )
+        roots = list(organizations)
+        if len(roots) > 1:
+            raise CommandError("Multiple organizations match the LSGD root")
+        if roots:
+            metadata = roots[0].metadata
+            source = metadata.get(SOURCE_FIELD)
+            if metadata.get("care_tn_hierarchy") not in (None, "lsgd") or (
+                source is not None
+                and (not isinstance(source, dict) or source.get("key") != root.key)
+            ):
+                raise CommandError("Conflicting hierarchy on LSGD root")
+        return {(None, root.key): roots}, defaultdict(list)
+    organizations = organizations.filter(
+        parent_id__in={parents[location.parent_key].pk for location in batch}
+    )
     by_key, by_name = defaultdict(list), defaultdict(list)
     for organization in organizations.iterator(chunk_size=BATCH_SIZE):
         source = organization.metadata.get(SOURCE_FIELD)
@@ -295,11 +314,43 @@ def apply_batch(batch, geography, parents, keys, counts):
         counts["updated"] += len(updated)
 
 
+def adopt_lsg_root(external_id):
+    """Make an existing top-level organization the LSGD root.
+
+    Care can already hold the same LGD tree under a root with another name, such as
+    "Tamil Nadu". Adopting that root lets the import match the tree by name instead
+    of building a second copy.
+    """
+    roots = Organization._base_manager.filter(  # noqa: SLF001
+        org_type="govt", parent__isnull=True
+    )
+    root = roots.select_for_update().filter(external_id=external_id).first()
+    if root is None or root.deleted or not root.active:
+        msg = f"No active top-level government organization has ID {external_id}"
+        raise CommandError(msg)
+    if root.metadata.get("care_tn_hierarchy") not in (None, "lsgd"):
+        msg = f"{root.name} already belongs to another hierarchy"
+        raise CommandError(msg)
+    others = roots.filter(
+        Q(metadata__care_tn_hierarchy="lsgd") | Q(name__iexact=LSG_ROOT[1])
+    ).exclude(pk=root.pk)
+    if others.exists():
+        msg = "Another top-level organization is already the LSGD root"
+        raise CommandError(msg)
+    if root.metadata.get("care_tn_hierarchy") != "lsgd":
+        root.metadata = {**root.metadata, "care_tn_hierarchy": "lsgd"}
+        root.modified_date = timezone.now()
+        root.save(update_fields=["metadata", "modified_date"])
+    return root
+
+
 @transaction.atomic
-def import_organizations(geography):
+def import_organizations(geography, adopt_root=None):
     if connection.vendor == "postgresql":
         with connection.cursor() as cursor:
-            cursor.execute("SELECT pg_advisory_xact_lock(%s)", [IMPORT_LOCK_ID])
+            cursor.execute("SELECT pg_advisory_xact_lock(%s)", [ROOTS_LOCK_ID])
+    if adopt_root is not None:
+        adopt_lsg_root(adopt_root)
     counts = Counter()
     parents = {}
     keys = imported_organizations()

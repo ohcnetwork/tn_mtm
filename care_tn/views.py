@@ -1,28 +1,41 @@
+import operator
+from functools import reduce
+
 from django.db import transaction
-from django.db.models import OuterRef, Subquery
+from django.db.models import F, OuterRef, Q, Subquery
 from django.shortcuts import get_object_or_404
 from django.utils.functional import cached_property
 from drf_spectacular.utils import OpenApiParameter, extend_schema, extend_schema_view
 from rest_framework import status
 from rest_framework.decorators import action
-from rest_framework.exceptions import APIException, PermissionDenied
+from rest_framework.exceptions import APIException, NotFound, PermissionDenied
+from rest_framework.filters import OrderingFilter
+from rest_framework.generics import ListAPIView
 from rest_framework.parsers import JSONParser
 from rest_framework.permissions import SAFE_METHODS
 from rest_framework.response import Response
 from rest_framework.views import APIView
-from rest_framework.viewsets import ModelViewSet
+from rest_framework.viewsets import ModelViewSet, ReadOnlyModelViewSet
 
-from care.emr.models.organization import Organization
+from care.emr.models.organization import Organization, OrganizationUser
 from care.emr.models.patient import Patient
+from care.emr.models.tag_config import TagConfig
+from care.facility.models.facility import Facility
 from care.security.authorization import AuthorizationController, AuthorizationHandler
 from care.utils.pagination.care_pagination import CareLimitOffsetPagination
-from care_tn.household_stats import household_stats, organizations_with_household_access
+from care_tn.household_stats import (
+    facility_household_stats,
+    household_stats,
+    organizations_with_household_access,
+)
 from care_tn.household_status import filter_by_visit_status
 from care_tn.models import (
     Household,
+    PatientPrimaryFacility,
     PDSHouseholdMember,
     normalize_household_tag,
     patients_in_organization,
+    refresh_family_head,
 )
 from care_tn.nhm_households import (
     NHMImportError,
@@ -34,6 +47,7 @@ from care_tn.nhm_households import (
 from care_tn.permissions import HouseholdPermissions
 from care_tn.provider_errors import HouseholdProviderUnavailable
 from care_tn.serializers import (
+    FacilityHouseholdStatsSerializer,
     HouseholdListFilterSerializer,
     HouseholdPatientSerializer,
     HouseholdSerializer,
@@ -41,6 +55,8 @@ from care_tn.serializers import (
     HouseholdStatsResponseSerializer,
     NHMHouseholdImportRequestSerializer,
     NHMHouseholdImportResultSerializer,
+    PatientPrimaryFacilityListFilterSerializer,
+    PatientPrimaryFacilitySerializer,
 )
 
 
@@ -156,7 +172,7 @@ class NHMHouseholdImportView(HouseholdOrganizationAccess, APIView):
         )
 
 
-class HouseholdPagination(CareLimitOffsetPagination):
+class ListPagination(CareLimitOffsetPagination):
     def get_paginated_response_schema(self, schema):
         return {
             "type": "object",
@@ -165,14 +181,64 @@ class HouseholdPagination(CareLimitOffsetPagination):
         }
 
 
+HOUSEHOLD_LIST_PARAMETERS = [
+    HouseholdListFilterSerializer,
+    OpenApiParameter(
+        "tag", str, description="Match a complete tag label, ignoring case."
+    ),
+]
+
+
+def filter_households(households, query_params):
+    filters = HouseholdListFilterSerializer(data=query_params)
+    filters.is_valid(raise_exception=True)
+    if address := filters.validated_data.get("address"):
+        households = households.filter(address__icontains=address)
+    if visit_status := filters.validated_data.get("visit_status"):
+        households = filter_by_visit_status(households, visit_status)
+    tag = normalize_household_tag(query_params.get("tag", ""))
+    if tag:
+        households = households.filter(
+            tags__organization_id=F("organization_id"),
+            tags__normalized_name=tag,
+        )
+    if ordering := filters.validated_data.get("ordering"):
+        households = households.order_by(ordering, "-id")
+    return households
+
+
+def households_with_access(households, user):
+    if user.is_superuser:
+        return households
+    roles = AuthorizationHandler().get_role_from_permissions(
+        [
+            HouseholdPermissions.can_view_tn_households.name,
+            HouseholdPermissions.can_manage_tn_households.name,
+        ]
+    )
+    organizations = list(
+        OrganizationUser.objects.filter(user=user, role_id__in=roles).values_list(
+            "organization_id", flat=True
+        )
+    )
+    return households.filter(
+        Q(organization_id__in=organizations)
+        | Q(organization__parent_cache__overlap=organizations)
+    )
+
+
+def facility_households(facility_id, user):
+    facility = get_object_or_404(Facility.objects.all(), external_id=facility_id)
+    # A facility's households can span organizations. Include only those the
+    # user can already see through household access in their organization.
+    return households_with_access(
+        Household.objects.filter(facility=facility, organization__deleted=False), user
+    )
+
+
 @extend_schema_view(
     list=extend_schema(
-        parameters=[
-            HouseholdListFilterSerializer,
-            OpenApiParameter(
-                "tag", str, description="Match a complete tag label, ignoring case."
-            ),
-        ],
+        parameters=HOUSEHOLD_LIST_PARAMETERS,
         responses=HouseholdSerializer(many=True),
     ),
     retrieve=extend_schema(responses=HouseholdSerializer),
@@ -188,7 +254,7 @@ class HouseholdPagination(CareLimitOffsetPagination):
 class HouseholdViewSet(HouseholdOrganizationAccess, ModelViewSet):
     allow_view_only = True
     serializer_class = HouseholdSerializer
-    pagination_class = HouseholdPagination
+    pagination_class = ListPagination
     lookup_field = "external_id"
     lookup_url_kwarg = "household_id"
     lookup_value_converter = "uuid"
@@ -198,20 +264,9 @@ class HouseholdViewSet(HouseholdOrganizationAccess, ModelViewSet):
             return Household.objects.none()
         households = Household.objects.filter(
             organization=self.organization
-        ).select_related("organization")
+        ).select_related("organization", "facility", "family_head", "updated_by")
         if self.action == "list":
-            filters = HouseholdListFilterSerializer(data=self.request.query_params)
-            filters.is_valid(raise_exception=True)
-            if address := filters.validated_data.get("address"):
-                households = households.filter(address__icontains=address)
-            if visit_status := filters.validated_data.get("visit_status"):
-                households = filter_by_visit_status(households, visit_status)
-            tag = normalize_household_tag(self.request.query_params.get("tag", ""))
-            if tag:
-                households = households.filter(
-                    tags__organization_id=self.organization.pk,
-                    tags__normalized_name=tag,
-                )
+            households = filter_households(households, self.request.query_params)
         if self.action in ("list", "retrieve"):
             households = households.prefetch_related("tags")
         if self.request.method in ("PATCH", "PUT", "DELETE"):
@@ -253,19 +308,19 @@ class HouseholdViewSet(HouseholdOrganizationAccess, ModelViewSet):
     @action(detail=True, methods=["get"])
     def patients(self, request, *args, **kwargs):
         household = self.get_object()
-        relationship = (
-            PDSHouseholdMember.objects.filter(
-                household=household, patient_id=OuterRef("pk")
-            )
-            .exclude(relationship="")
-            .order_by("-pk")
-            .values("relationship")[:1]
-        )
+        members = PDSHouseholdMember.objects.filter(
+            household=household, patient_id=OuterRef("pk")
+        ).order_by("-pk")
+        relationship = members.exclude(relationship="").values("relationship")[:1]
+        name_tamil = members.exclude(name_tamil="").values("name_tamil")[:1]
         patients = (
             self.filter_visible_patients(
                 self.organization_patients(household.patients.all())
             )
-            .annotate(relationship=Subquery(relationship))
+            .annotate(
+                relationship=Subquery(relationship),
+                name_tamil=Subquery(name_tamil),
+            )
             .order_by("name", "pk")
         )
         page = self.paginate_queryset(patients)
@@ -290,6 +345,7 @@ class HouseholdViewSet(HouseholdOrganizationAccess, ModelViewSet):
             self.filter_visible_patients(patients), external_id=patient_id
         )
         household.patients.add(patient)
+        refresh_family_head(household)
         return Response(status=status.HTTP_204_NO_CONTENT)
 
     @extend_schema(request=None, responses={204: None})
@@ -304,4 +360,103 @@ class HouseholdViewSet(HouseholdOrganizationAccess, ModelViewSet):
         )
         if patient is not None:
             household.patients.remove(patient)
+            refresh_family_head(household)
         return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+@extend_schema_view(
+    get=extend_schema(
+        parameters=HOUSEHOLD_LIST_PARAMETERS,
+        responses=HouseholdSerializer(many=True),
+    )
+)
+class FacilityHouseholdListView(ListAPIView):
+    serializer_class = HouseholdSerializer
+    pagination_class = ListPagination
+
+    def get_queryset(self):
+        if getattr(self, "swagger_fake_view", False):
+            return Household.objects.none()
+        households = facility_households(self.kwargs["facility_id"], self.request.user)
+        households = filter_households(households, self.request.query_params)
+        return households.select_related(
+            "organization", "facility", "family_head", "updated_by"
+        ).prefetch_related("tags")
+
+
+class FacilityHouseholdStatsView(APIView):
+    @extend_schema(responses=FacilityHouseholdStatsSerializer)
+    def get(self, request, facility_id):
+        households = facility_households(facility_id, request.user)
+        result = FacilityHouseholdStatsSerializer(facility_household_stats(households))
+        return Response(result.data)
+
+
+@extend_schema_view(
+    list=extend_schema(
+        parameters=[PatientPrimaryFacilityListFilterSerializer],
+        responses=PatientPrimaryFacilitySerializer(many=True),
+    ),
+    retrieve=extend_schema(responses=PatientPrimaryFacilitySerializer),
+)
+class PatientPrimaryFacilityViewSet(ReadOnlyModelViewSet):
+    serializer_class = PatientPrimaryFacilitySerializer
+    pagination_class = ListPagination
+    filter_backends = (OrderingFilter,)
+    ordering_fields = ("created_date", "modified_date")
+    lookup_field = "external_id"
+    lookup_value_converter = "uuid"
+
+    def get_queryset(self):
+        if getattr(self, "swagger_fake_view", False):
+            return PatientPrimaryFacility.objects.none()
+        links = PatientPrimaryFacility.objects.filter(
+            patient__deleted=False, facility__deleted=False
+        ).select_related("patient", "facility")
+        if self.action != "list":
+            return links
+        # List only the patients Care itself would list for this user.
+        patients = AuthorizationController.call(
+            "get_filtered_patients", Patient.objects.all(), self.request.user
+        )
+        links = links.filter(patient__in=patients)
+        filters = PatientPrimaryFacilityListFilterSerializer(
+            data=self.request.query_params
+        )
+        filters.is_valid(raise_exception=True)
+        if facility := filters.validated_data.get("facility"):
+            links = links.filter(facility__external_id=facility)
+        if patient := filters.validated_data.get("patient"):
+            links = links.filter(patient__external_id=patient)
+        if tags := filters.validated_data.get("tags"):
+            links = self.filter_tags(
+                links, tags, filters.validated_data["tags_behavior"]
+            )
+        return links
+
+    @staticmethod
+    def filter_tags(links, tag_ids, behavior):
+        # Care stores instance tags in an array and facility tags under the
+        # facility's primary key.
+        conditions = [
+            Q(patient__instance_tags__contains=[tag_id])
+            if facility_id is None
+            else Q(patient__facility_tags__contains={str(facility_id): [tag_id]})
+            for tag_id, facility_id in TagConfig.objects.filter(
+                external_id__in=tag_ids
+            ).values_list("id", "facility_id")
+        ]
+        if not conditions or (
+            behavior == "all" and len(conditions) < len(set(tag_ids))
+        ):
+            return links.none()
+        combine = operator.or_ if behavior == "any" else operator.and_
+        return links.filter(reduce(combine, conditions))
+
+    def get_object(self):
+        link = super().get_object()
+        if not AuthorizationController.call(
+            "can_view_patient_obj", self.request.user, link.patient
+        ):
+            raise NotFound
+        return link

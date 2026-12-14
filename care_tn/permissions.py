@@ -17,6 +17,12 @@ class HouseholdPermissions(Enum):
         PermissionContext.ORGANIZATION,
         [ADMINISTRATOR],
     )
+    can_import_tn_households = Permission(
+        "Can Bulk Import Tamil Nadu Households",
+        "Create, update and move households and their members in bulk",
+        PermissionContext.ORGANIZATION,
+        [ADMINISTRATOR],
+    )
     can_lookup_tn_households_by_aadhaar = Permission(
         "Can Look Up Tamil Nadu Households by Aadhaar",
         "Look up and import PDS households in assigned government organizations",

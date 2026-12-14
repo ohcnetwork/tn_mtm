@@ -2,12 +2,20 @@ from django.db import transaction
 from django.urls import path
 from rest_framework.routers import SimpleRouter
 
+from care_tn.import_views import HouseholdImportView, ImportReferencesView
 from care_tn.pds_views import (
     PDSHouseholdImportView,
     PDSHouseholdLookupView,
     PDSRationCardLookupView,
 )
-from care_tn.views import HouseholdStatsView, HouseholdViewSet, NHMHouseholdImportView
+from care_tn.views import (
+    FacilityHouseholdListView,
+    FacilityHouseholdStatsView,
+    HouseholdStatsView,
+    HouseholdViewSet,
+    NHMHouseholdImportView,
+    PatientPrimaryFacilityViewSet,
+)
 
 router = SimpleRouter(use_regex_path=False)
 router.register(
@@ -15,8 +23,30 @@ router.register(
     HouseholdViewSet,
     basename="tn-household",
 )
+router.register("people", PatientPrimaryFacilityViewSet, basename="tn-people")
 urlpatterns = [
     path("households/stats/", HouseholdStatsView.as_view(), name="tn-household-stats"),
+    path(
+        "imports/households/",
+        # Each household commits on its own, so a failure affects only that one.
+        transaction.non_atomic_requests(HouseholdImportView.as_view()),
+        name="tn-household-import",
+    ),
+    path(
+        "imports/references/",
+        ImportReferencesView.as_view(),
+        name="tn-import-references",
+    ),
+    path(
+        "facilities/<uuid:facility_id>/households/",
+        FacilityHouseholdListView.as_view(),
+        name="tn-facility-households",
+    ),
+    path(
+        "facilities/<uuid:facility_id>/households/stats/",
+        FacilityHouseholdStatsView.as_view(),
+        name="tn-facility-household-stats",
+    ),
     path(
         "organizations/<uuid:organization_id>/households/lookup-aadhaar/",
         transaction.non_atomic_requests(PDSHouseholdLookupView.as_view()),

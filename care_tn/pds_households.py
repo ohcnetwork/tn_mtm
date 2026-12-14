@@ -45,6 +45,7 @@ class PDSMember:
     phone_number: str | None
     relationship: str | None
     source_reference: str | None
+    name_tamil: str | None = None
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -56,6 +57,7 @@ class PDSHousehold:
     village: str
     pincode: str | None
     members: tuple[PDSMember, ...]
+    ration_shop_code: str | None = None
 
 
 def fetch_pds_household(aadhaar: str) -> PDSHousehold:
@@ -241,6 +243,7 @@ def _ration_card_row(row):
         "mobileNumber": row.get("mobileNumber"),
         "AadharNumber": row.get("aadharNumber"),
         "FamilyRelationship": row.get("relation"),
+        "ration_shop_code": row.get("rationShopCode"),
     }
 
 
@@ -289,6 +292,8 @@ def _normalize_household(payload, *, ration_card=False):
         message = "PDS did not return a usable household address."
         raise PDSLookupError(message, failure=ProviderFailure.RESPONSE)
 
+    shop_codes = [_clean_text(row.get("ration_shop_code")) for row in rows]
+    shop_code = next((code for code in shop_codes if code), None)
     return PDSHousehold(
         card_number=card_number,
         address=address,
@@ -297,10 +302,12 @@ def _normalize_household(payload, *, ration_card=False):
         village=village,
         pincode=next(iter(pincodes), None),
         members=tuple(_normalize_member(row) for row in rows),
+        ration_shop_code=shop_code if shop_code and len(shop_code) <= 20 else None,
     )
 
 
 def _normalize_member(row):
+    name_tamil = _clean_text(row.get("name_in_tamil"))
     name = _clean_text(row.get("name_in_english")) or _required_text(
         row, "name_in_tamil"
     )
@@ -311,7 +318,9 @@ def _normalize_member(row):
         _clean_text(row.get("AadharNumber")) or ""
     )
     relationship = _clean_text(row.get("FamilyRelationship"))
-    if relationship and len(relationship) > MAX_RELATIONSHIP_LENGTH:
+    if relationship and (
+        len(relationship) > MAX_RELATIONSHIP_LENGTH or relationship.upper() == "NULL"
+    ):
         relationship = None
     return PDSMember(
         name=name,
@@ -320,6 +329,7 @@ def _normalize_member(row):
         phone_number=f"+91{mobile[1]}" if mobile else None,
         relationship=relationship,
         source_reference=masked_aadhaar[1] if masked_aadhaar else None,
+        name_tamil=name_tamil if name_tamil and len(name_tamil) <= 200 else None,
     )
 
 
