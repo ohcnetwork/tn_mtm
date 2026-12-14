@@ -271,7 +271,7 @@ The caller needs `can_import_tn_households`, `can_create_patient` and `can_list_
 
 ### PDS household details
 
-Households store the PDS `village_name`, `taluk_name`, `district_name` and `ration_shop_code`. `family_head` is the Care UUID of the member whose PDS relationship is **Family Head**, or `null` when the card names none. Care recalculates it whenever an import or membership change alters the members. Each PDS member stores its `relationship` and `name_tamil`. The household API returns these fields read-only, and the household patient list adds `name_tamil`. The PDS lookup screens save the same details. A relationship of `NULL` from PDS is stored as blank.
+Households store the PDS `village_name`, `taluk_name`, `district_name` and `ration_shop_code`. `family_head` is the name of the member whose PDS relationship is **Family Head**, or `null` when the card names none. `smart_card_number` is read from that member's **Smart card (PDS)** identifier, or `null` without a family head or identifier. Care recalculates it whenever an import or membership change alters the members. Each PDS member stores its `relationship` and `name_tamil`. The household API returns these fields read-only, and the household patient list adds `name_tamil`. The PDS lookup screens save the same details. A relationship of `NULL` from PDS is stored as blank.
 
 ### HSC ration shop lookup
 

@@ -234,7 +234,8 @@ class HouseholdImportAPITests(APITestCase):
                 },
             )
         )
-        self.assertEqual(str(response.data["family_head"]), str(head.external_id))
+        self.assertEqual(response.data["family_head"], "Example Head")
+        self.assertEqual(response.data["smart_card_number"], CARD)
         self.assertEqual(response.data["ration_shop_code"], "16XX001PN")
         response = self.client.get(
             reverse(

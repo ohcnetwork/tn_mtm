@@ -7,6 +7,7 @@ from care.emr.models.patient import Patient
 from care.emr.resources.patient.spec import GenderChoices
 from care.users.models import User
 from care_tn.household_status import VISIT_STATUSES
+from care_tn.identifiers import smart_card_config
 from care_tn.models import (
     HOUSEHOLD_TAG_MAX_LENGTH,
     FacilityRationShop,
@@ -34,9 +35,10 @@ class HouseholdSerializer(serializers.ModelSerializer):
     facility = serializers.UUIDField(
         source="facility.external_id", read_only=True, allow_null=True
     )
-    family_head = serializers.UUIDField(
-        source="family_head.external_id", read_only=True, allow_null=True
+    family_head = serializers.CharField(
+        source="family_head.name", read_only=True, allow_null=True
     )
+    smart_card_number = serializers.SerializerMethodField()
     latitude = serializers.DecimalField(
         max_digits=22,
         decimal_places=16,
@@ -72,6 +74,7 @@ class HouseholdSerializer(serializers.ModelSerializer):
             "district_name",
             "ration_shop_code",
             "family_head",
+            "smart_card_number",
             "tags",
             "latitude",
             "longitude",
@@ -84,6 +87,24 @@ class HouseholdSerializer(serializers.ModelSerializer):
             "taluk_name",
             "district_name",
             "ration_shop_code",
+        )
+
+    def get_smart_card_number(self, household) -> str | None:
+        # Read from the family head's cached identifiers; look the config up once.
+        if "smart_card_config" not in self.context:
+            config = smart_card_config()
+            self.context["smart_card_config"] = config and str(config.external_id)
+        config_id = self.context["smart_card_config"]
+        head = household.family_head
+        if head is None or config_id is None:
+            return None
+        return next(
+            (
+                identifier["value"]
+                for identifier in head.instance_identifiers or []
+                if identifier.get("config") == config_id
+            ),
+            None,
         )
 
     def validate(self, attrs):
