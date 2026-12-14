@@ -2,7 +2,7 @@ import operator
 from functools import reduce
 
 from django.db import transaction
-from django.db.models import OuterRef, Q, Subquery
+from django.db.models import F, OuterRef, Q, Subquery
 from django.shortcuts import get_object_or_404
 from django.utils.functional import cached_property
 from drf_spectacular.utils import OpenApiParameter, extend_schema, extend_schema_view
@@ -10,15 +10,17 @@ from rest_framework import status
 from rest_framework.decorators import action
 from rest_framework.exceptions import APIException, NotFound, PermissionDenied
 from rest_framework.filters import OrderingFilter
+from rest_framework.generics import ListAPIView
 from rest_framework.parsers import JSONParser
 from rest_framework.permissions import SAFE_METHODS
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework.viewsets import ModelViewSet, ReadOnlyModelViewSet
 
-from care.emr.models.organization import Organization
+from care.emr.models.organization import Organization, OrganizationUser
 from care.emr.models.patient import Patient
 from care.emr.models.tag_config import TagConfig
+from care.facility.models.facility import Facility
 from care.security.authorization import AuthorizationController, AuthorizationHandler
 from care.utils.pagination.care_pagination import CareLimitOffsetPagination
 from care_tn.household_stats import household_stats, organizations_with_household_access
@@ -173,14 +175,53 @@ class ListPagination(CareLimitOffsetPagination):
         }
 
 
+HOUSEHOLD_LIST_PARAMETERS = [
+    HouseholdListFilterSerializer,
+    OpenApiParameter(
+        "tag", str, description="Match a complete tag label, ignoring case."
+    ),
+]
+
+
+def filter_households(households, query_params):
+    filters = HouseholdListFilterSerializer(data=query_params)
+    filters.is_valid(raise_exception=True)
+    if address := filters.validated_data.get("address"):
+        households = households.filter(address__icontains=address)
+    if visit_status := filters.validated_data.get("visit_status"):
+        households = filter_by_visit_status(households, visit_status)
+    tag = normalize_household_tag(query_params.get("tag", ""))
+    if tag:
+        households = households.filter(
+            tags__organization_id=F("organization_id"),
+            tags__normalized_name=tag,
+        )
+    return households
+
+
+def households_with_access(households, user):
+    if user.is_superuser:
+        return households
+    roles = AuthorizationHandler().get_role_from_permissions(
+        [
+            HouseholdPermissions.can_view_tn_households.name,
+            HouseholdPermissions.can_manage_tn_households.name,
+        ]
+    )
+    organizations = list(
+        OrganizationUser.objects.filter(user=user, role_id__in=roles).values_list(
+            "organization_id", flat=True
+        )
+    )
+    return households.filter(
+        Q(organization_id__in=organizations)
+        | Q(organization__parent_cache__overlap=organizations)
+    )
+
+
 @extend_schema_view(
     list=extend_schema(
-        parameters=[
-            HouseholdListFilterSerializer,
-            OpenApiParameter(
-                "tag", str, description="Match a complete tag label, ignoring case."
-            ),
-        ],
+        parameters=HOUSEHOLD_LIST_PARAMETERS,
         responses=HouseholdSerializer(many=True),
     ),
     retrieve=extend_schema(responses=HouseholdSerializer),
@@ -206,20 +247,9 @@ class HouseholdViewSet(HouseholdOrganizationAccess, ModelViewSet):
             return Household.objects.none()
         households = Household.objects.filter(
             organization=self.organization
-        ).select_related("organization")
+        ).select_related("organization", "facility")
         if self.action == "list":
-            filters = HouseholdListFilterSerializer(data=self.request.query_params)
-            filters.is_valid(raise_exception=True)
-            if address := filters.validated_data.get("address"):
-                households = households.filter(address__icontains=address)
-            if visit_status := filters.validated_data.get("visit_status"):
-                households = filter_by_visit_status(households, visit_status)
-            tag = normalize_household_tag(self.request.query_params.get("tag", ""))
-            if tag:
-                households = households.filter(
-                    tags__organization_id=self.organization.pk,
-                    tags__normalized_name=tag,
-                )
+            households = filter_households(households, self.request.query_params)
         if self.action in ("list", "retrieve"):
             households = households.prefetch_related("tags")
         if self.request.method in ("PATCH", "PUT", "DELETE"):
@@ -313,6 +343,34 @@ class HouseholdViewSet(HouseholdOrganizationAccess, ModelViewSet):
         if patient is not None:
             household.patients.remove(patient)
         return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+@extend_schema_view(
+    get=extend_schema(
+        parameters=HOUSEHOLD_LIST_PARAMETERS,
+        responses=HouseholdSerializer(many=True),
+    )
+)
+class FacilityHouseholdListView(ListAPIView):
+    serializer_class = HouseholdSerializer
+    pagination_class = ListPagination
+
+    def get_queryset(self):
+        if getattr(self, "swagger_fake_view", False):
+            return Household.objects.none()
+        facility = get_object_or_404(
+            Facility.objects.all(), external_id=self.kwargs["facility_id"]
+        )
+        # A facility's households can span organizations. List only those the
+        # user can already see through household access in their organization.
+        households = households_with_access(
+            Household.objects.filter(facility=facility, organization__deleted=False),
+            self.request.user,
+        )
+        households = filter_households(households, self.request.query_params)
+        return households.select_related("organization", "facility").prefetch_related(
+            "tags"
+        )
 
 
 @extend_schema_view(

@@ -20,6 +20,9 @@ class HouseholdSerializer(serializers.ModelSerializer):
     organization = serializers.UUIDField(
         source="organization.external_id", read_only=True
     )
+    facility = serializers.UUIDField(
+        source="facility.external_id", read_only=True, allow_null=True
+    )
     latitude = serializers.DecimalField(
         max_digits=22,
         decimal_places=16,
@@ -44,7 +47,15 @@ class HouseholdSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Household
-        fields = ("id", "organization", "address", "tags", "latitude", "longitude")
+        fields = (
+            "id",
+            "organization",
+            "facility",
+            "address",
+            "tags",
+            "latitude",
+            "longitude",
+        )
 
     def validate(self, attrs):
         latitude = attrs.get("latitude", getattr(self.instance, "latitude", None))

@@ -53,6 +53,13 @@ class Household(EMRBaseModel):
         on_delete=models.CASCADE,
         related_name="+",
     )
+    facility = models.ForeignKey(
+        "facility.Facility",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="+",
+    )
     address = models.TextField()
     latitude = models.DecimalField(
         max_digits=22, decimal_places=16, null=True, blank=True

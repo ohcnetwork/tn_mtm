@@ -81,6 +81,12 @@ The patient list and membership operations also apply Care's patient list visibi
 
 Care returns results for organizations the caller can view or manage, including zero totals for accessible organizations with no households. The endpoint groups households once per owning organization and adds those counts to requested ancestors. Apply the migration to install the PostgreSQL index on organization ancestry.
 
+## Facility households
+
+`GET /api/care_tn/facilities/{facility_id}/households/` lists the households linked to a Care facility. It returns the same paginated household records and accepts the same `address`, `visit_status` and `tag` filters as the organization household list. A `tag` matches households in any organization with that label.
+
+A facility's households can belong to several organizations. The list includes a household only when the caller has `can_view_tn_households` or `can_manage_tn_households` in its organization or one of its ancestors. Facility roles alone do not grant access. An unknown or deleted facility returns 404.
+
 ## API
 
 All paths are relative to `/api/care_tn/organizations/{organization_id}/households/`. Every path identifier is a Care UUID. The collection lists households owned directly by the selected organization.
@@ -100,7 +106,7 @@ All paths are relative to `/api/care_tn/organizations/{organization_id}/househol
 | POST | `lookup-ration-card/` | Preview a PDS household using its 12-digit ration card number |
 | POST | `import-pds/` | Save the reviewed PDS household and its members together (`import-aadhaar/` also remains available) |
 
-The list endpoints accept `limit` and `offset` and return `{"count": ..., "results": [...]}`. Household records contain `id`, `organization`, `address`, `tags`, `latitude` and `longitude`. Patient summaries contain `id`, `name`, `gender`, `year_of_birth` and the PDS `relationship` when available.
+The list endpoints accept `limit` and `offset` and return `{"count": ..., "results": [...]}`. Household records contain `id`, `organization`, `facility`, `address`, `tags`, `latitude` and `longitude`. The `facility` is a Care facility UUID or `null`. The API returns it but does not change it. Scripts set `Household.facility` directly. Patient summaries contain `id`, `name`, `gender`, `year_of_birth` and the PDS `relationship` when available.
 
 The household list also accepts `address` for case-insensitive address search and `visit_status` with `not_visited`, `not_verified`, or `verified`. Search and status filters apply before pagination within the selected organization. Households with both visit tags count as verified in lists and stats.
 

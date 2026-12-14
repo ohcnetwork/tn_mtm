@@ -8,6 +8,7 @@ from care_tn.pds_views import (
     PDSRationCardLookupView,
 )
 from care_tn.views import (
+    FacilityHouseholdListView,
     HouseholdStatsView,
     HouseholdViewSet,
     NHMHouseholdImportView,
@@ -23,6 +24,11 @@ router.register(
 router.register("people", PatientPrimaryFacilityViewSet, basename="tn-people")
 urlpatterns = [
     path("households/stats/", HouseholdStatsView.as_view(), name="tn-household-stats"),
+    path(
+        "facilities/<uuid:facility_id>/households/",
+        FacilityHouseholdListView.as_view(),
+        name="tn-facility-households",
+    ),
     path(
         "organizations/<uuid:organization_id>/households/lookup-aadhaar/",
         transaction.non_atomic_requests(PDSHouseholdLookupView.as_view()),
