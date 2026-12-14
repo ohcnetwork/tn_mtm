@@ -3,18 +3,32 @@ from uuid import uuid4
 from rest_framework import status
 from rest_framework.test import APITestCase
 
-from care.emr.models.organization import Organization, OrganizationUser
-from care.emr.models.patient import Patient
+from care.emr.models.organization import (
+    FacilityOrganizationUser,
+    Organization,
+    OrganizationUser,
+)
+from care.emr.models.patient import (
+    Patient,
+    PatientIdentifier,
+    PatientIdentifierConfig,
+)
 from care.emr.models.tag_config import TagConfig
 from care.facility.models.facility import REVERSE_REVERSE_FACILITY_TYPES, Facility
 from care.security.models import PermissionModel, RoleModel, RolePermission
 from care.security.permissions.base import PermissionController
 from care.security.permissions.patient import PatientPermissions
+from care.security.permissions.patient_identifier_config import (
+    PatientIdentifierConfigPermissions,
+)
 from care.security.roles.role import RoleContext
 from care.users.models import User
 from care_tn.models import PatientPrimaryFacility
 
 LIST_PATIENTS = PatientPermissions.can_list_patients.name
+READ_IDENTIFIER_CONFIGS = (
+    PatientIdentifierConfigPermissions.can_read_patient_identifier_config.name
+)
 PEOPLE_URL = "/api/care_tn/people/"
 
 
@@ -75,9 +89,24 @@ class PrimaryFacilityAPITests(APITestCase):
         self.client.force_authenticate(self.user)
 
     def grant(self, organization, *slugs):
+        role = self.make_role(RoleContext.GOVT_ORG, *slugs)
+        OrganizationUser.objects.create(
+            organization=organization, user=self.user, role=role
+        )
+
+    def grant_in_facility(self, facility, *slugs):
+        role = self.make_role(RoleContext.FACILITY, *slugs)
+        FacilityOrganizationUser.objects.create(
+            organization=facility.default_internal_organization,
+            user=self.user,
+            role=role,
+        )
+
+    @staticmethod
+    def make_role(context, *slugs):
         metadata = PermissionController.get_permissions()
         role = RoleModel.objects.create(
-            name=f"Test role {uuid4()}", contexts=[RoleContext.GOVT_ORG.value]
+            name=f"Test role {uuid4()}", contexts=[context.value]
         )
         for slug in slugs:
             permission, _ = PermissionModel.objects.get_or_create(
@@ -89,9 +118,11 @@ class PrimaryFacilityAPITests(APITestCase):
                 },
             )
             RolePermission.objects.create(role=role, permission=permission)
-        OrganizationUser.objects.create(
-            organization=organization, user=self.user, role=role
-        )
+        return role
+
+    @staticmethod
+    def identify(patient, config, value):
+        PatientIdentifier.objects.create(patient=patient, config=config, value=value)
 
     def link(self, patient):
         return PatientPrimaryFacility.objects.get(patient=patient)
@@ -176,13 +207,77 @@ class PrimaryFacilityAPITests(APITestCase):
         self.assert_people({**facility, "tags": partly_unknown, "tags_behavior": "all"})
         self.assert_people({**facility, "tags": uuid4()})
 
+    def test_name_filter_matches_part_of_the_patient_name(self):
+        self.client.force_authenticate(self.admin)
+        self.assert_people({"name": "visi"}, self.patient)
+        self.assert_people(
+            {"name": " PATIENT ", "facility": self.facility.external_id},
+            self.patient,
+            self.hidden,
+        )
+        self.assert_people({"name": ""}, self.patient, self.hidden, self.elsewhere)
+        self.assert_people({"name": "Unassigned"})
+
+    def test_identifier_filter_matches_like_care_patient_search(self):
+        self.client.force_authenticate(self.admin)
+        exact = PatientIdentifierConfig.objects.create(status="active")
+        partial = PatientIdentifierConfig.objects.create(
+            status="active",
+            config={"retrieve_config": {"retrieve_partial_search": True}},
+        )
+        self.identify(self.patient, exact, "TN-123")
+        self.identify(self.hidden, exact, "TN-1234")
+        self.identify(self.patient, partial, "Ward 7 North")
+        self.identify(self.hidden, partial, "ward 7 south")
+        self.identify(self.elsewhere, partial, "TN-123")
+
+        def search(config, value):
+            return {"identifier_config": config.external_id, "identifier": value}
+
+        # Without partial search the whole value must match exactly.
+        self.assert_people(search(exact, "TN-123"), self.patient)
+        self.assert_people(search(exact, " TN-1234 "), self.hidden)
+        self.assert_people(search(exact, "tn-123"))
+        self.assert_people(search(exact, "TN"))
+
+        # With it, every word must appear in the value, in any case or order.
+        self.assert_people(search(partial, "7 WARD"), self.patient, self.hidden)
+        self.assert_people(search(partial, "north"), self.patient)
+        self.assert_people(search(partial, "TN-123"), self.elsewhere)
+        self.assert_people(search(partial, "ward east"))
+
+    def test_facility_identifier_configs_need_permission_in_the_facility(self):
+        self.grant(self.organization, LIST_PATIENTS)
+        config = PatientIdentifierConfig.objects.create(
+            status="active", facility=self.facility
+        )
+        self.identify(self.patient, config, "HSC-1")
+        query = {"identifier_config": config.external_id, "identifier": "HSC-1"}
+
+        response = self.client.get(PEOPLE_URL, query)
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+        self.grant_in_facility(self.other_facility, READ_IDENTIFIER_CONFIGS)
+        response = self.client.get(PEOPLE_URL, query)
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+        self.grant_in_facility(self.facility, READ_IDENTIFIER_CONFIGS)
+        self.assert_people(query, self.patient)
+
     def test_invalid_filters_are_rejected(self):
+        config = PatientIdentifierConfig.objects.create(status="active")
         for query in (
             {"facility": "aviyanur"},
             {"patient": "12"},
             {"tags": "follow-up"},
             {"tags": ""},
             {"tags": uuid4(), "tags_behavior": "some"},
+            {"name": "x" * 201},
+            {"identifier": "TN-123"},
+            {"identifier_config": config.external_id},
+            {"identifier_config": config.external_id, "identifier": " "},
+            {"identifier_config": "smart-card", "identifier": "TN-123"},
+            {"identifier_config": uuid4(), "identifier": "TN-123"},
         ):
             with self.subTest(query=query):
                 response = self.client.get(PEOPLE_URL, query)

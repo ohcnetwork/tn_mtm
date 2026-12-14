@@ -322,8 +322,17 @@ class PatientPrimaryFacilitySerializer(serializers.ModelSerializer):
 class PatientPrimaryFacilityListFilterSerializer(serializers.Serializer):
     facility = serializers.UUIDField(required=False)
     patient = serializers.UUIDField(required=False)
+    name = serializers.CharField(required=False, allow_blank=True, max_length=200)
+    identifier_config = serializers.UUIDField(required=False)
+    identifier = serializers.CharField(required=False, max_length=1024)
     tags = serializers.ListField(child=serializers.UUIDField(), required=False)
     tags_behavior = serializers.ChoiceField(choices=("any", "all"), default="any")
+
+    def validate(self, attrs):
+        if ("identifier_config" in attrs) != ("identifier" in attrs):
+            msg = "identifier_config and identifier must be given together."
+            raise serializers.ValidationError(msg)
+        return attrs
 
 
 class FacilityRationShopSerializer(serializers.ModelSerializer):

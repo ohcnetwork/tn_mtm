@@ -8,7 +8,12 @@ from django.utils.functional import cached_property
 from drf_spectacular.utils import OpenApiParameter, extend_schema, extend_schema_view
 from rest_framework import status
 from rest_framework.decorators import action
-from rest_framework.exceptions import APIException, NotFound, PermissionDenied
+from rest_framework.exceptions import (
+    APIException,
+    NotFound,
+    PermissionDenied,
+    ValidationError,
+)
 from rest_framework.filters import OrderingFilter
 from rest_framework.generics import ListAPIView
 from rest_framework.parsers import JSONParser
@@ -18,7 +23,7 @@ from rest_framework.views import APIView
 from rest_framework.viewsets import ModelViewSet, ReadOnlyModelViewSet
 
 from care.emr.models.organization import FacilityOrganizationUser, Organization
-from care.emr.models.patient import Patient
+from care.emr.models.patient import Patient, PatientIdentifier, PatientIdentifierConfig
 from care.emr.models.tag_config import TagConfig
 from care.facility.models.facility import Facility
 from care.security.authorization import AuthorizationController, AuthorizationHandler
@@ -419,11 +424,40 @@ class PatientPrimaryFacilityViewSet(ReadOnlyModelViewSet):
             links = links.filter(facility__external_id=facility)
         if patient := filters.validated_data.get("patient"):
             links = links.filter(patient__external_id=patient)
+        if name := filters.validated_data.get("name"):
+            links = links.filter(patient__name__icontains=name)
+        if config := filters.validated_data.get("identifier_config"):
+            links = self.filter_identifier(
+                links, config, filters.validated_data["identifier"]
+            )
         if tags := filters.validated_data.get("tags"):
             links = self.filter_tags(
                 links, tags, filters.validated_data["tags_behavior"]
             )
         return links
+
+    def filter_identifier(self, links, config_id, value):
+        # Match identifiers the way Care's patient search does.
+        config = PatientIdentifierConfig.objects.filter(external_id=config_id).first()
+        if config is None:
+            raise ValidationError({"identifier_config": "Identifier config not found."})
+        if config.facility and not AuthorizationController.call(
+            "can_list_facility_patient_identifier_config",
+            self.request.user,
+            config.facility,
+        ):
+            raise PermissionDenied(
+                "Cannot search for patient identifier configs in this facility"
+            )
+        identifiers = PatientIdentifier.objects.filter(config=config)
+        retrieve_config = (config.config or {}).get("retrieve_config", {})
+        if retrieve_config.get("retrieve_partial_search", False):
+            # Every word of the value must appear in the identifier.
+            for term in value.split():
+                identifiers = identifiers.filter(value__icontains=term)
+        else:
+            identifiers = identifiers.filter(value=value)
+        return links.filter(patient__in=identifiers.values("patient_id"))
 
     @staticmethod
     def filter_tags(links, tag_ids, behavior):

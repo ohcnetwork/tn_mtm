@@ -312,6 +312,8 @@ PatientPrimaryFacility.objects.update_or_create(
 | --- | --- |
 | `facility` | Facility UUID |
 | `patient` | Patient UUID |
+| `name` | Part of the patient's name, ignoring case |
+| `identifier_config`, `identifier` | Patient identifier config UUID and value. Give both. As in Care's patient search, the value must match exactly unless the config enables `retrieve_partial_search`; then every word of the value must appear in the identifier, ignoring case. A facility's identifier config needs `can_read_patient_identifier_config` in that facility, or the request returns 403. An unknown config returns 400. |
 | `tags` | Patient tag UUID. Repeat the parameter to filter by more than one tag. Both instance and facility tags match. |
 | `tags_behavior` | `any` (default) or `all` |
 | `ordering` | `created_date` or `modified_date`, with a `-` prefix for descending. The default is the most recently changed record first. |
