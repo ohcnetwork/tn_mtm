@@ -178,6 +178,7 @@ class HouseholdStatsRequestSerializer(serializers.Serializer):
 class HouseholdListFilterSerializer(serializers.Serializer):
     address = serializers.CharField(required=False, allow_blank=True, max_length=120)
     visit_status = serializers.ChoiceField(choices=VISIT_STATUSES, required=False)
+    smart_card_number = serializers.RegexField(r"\A[0-9]{12}\Z", required=False)
     ordering = serializers.ChoiceField(
         choices=("address", "-address", "modified_date", "-modified_date"),
         required=False,

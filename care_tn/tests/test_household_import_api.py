@@ -236,6 +236,12 @@ class HouseholdImportAPITests(APITestCase):
         )
         self.assertEqual(response.data["family_head"], "Example Head")
         self.assertEqual(response.data["smart_card_number"], CARD)
+        households = reverse(
+            "tn-household-list", kwargs={"organization_id": self.village.external_id}
+        )
+        for card, expected in ((CARD, 1), ("000111222999", 0)):
+            found = self.client.get(households, {"smart_card_number": card})
+            self.assertEqual(found.data["count"], expected, found.data)
         self.assertEqual(response.data["ration_shop_code"], "16XX001PN")
         response = self.client.get(
             reverse(
