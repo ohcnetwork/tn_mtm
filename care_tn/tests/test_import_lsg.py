@@ -129,6 +129,45 @@ class ImportLSGTests(TestCase):
         self.assertEqual(root.name, "Local Government")
         self.assertEqual(Organization.objects.get(name="Cuddalore").parent, root)
 
+    def test_adopt_existing_tree(self):
+        # Care's own LGD load: same names, a different root and no plug metadata.
+        state = Organization.objects.create(
+            name="Tamil Nadu", org_type="govt", metadata={"govt_org_type": "state"}
+        )
+        district = Organization.objects.create(
+            name="Cuddalore", org_type="govt", parent=state
+        )
+        block = Organization.objects.create(
+            name="Annagramam Block Panchayat", org_type="govt", parent=district
+        )
+        load_lsg(adopt_root=state.external_id)
+        self.assertFalse(Organization.objects.filter(name="LSGD").exists())
+        state.refresh_from_db()
+        district.refresh_from_db()
+        block.refresh_from_db()
+        self.assertEqual(state.metadata["care_tn_hierarchy"], "lsgd")
+        self.assertEqual(state.name, "Tamil Nadu")
+        self.assertEqual(district.metadata["care_tn_geography"]["key"], DISTRICT[0])
+        self.assertEqual(block.metadata["care_tn_geography"]["key"], BLOCK[0])
+        self.assertEqual(
+            Organization.objects.filter(name="Cuddalore", org_type="govt").count(), 1
+        )
+        # Rerunning with the same option is a no-op for the root.
+        load_lsg(adopt_root=state.external_id)
+
+    def test_adopt_root_conflicts(self):
+        state = Organization.objects.create(name="Tamil Nadu", org_type="govt")
+        call_command("create_tn_organization_roots", stdout=StringIO())
+        with self.assertRaisesMessage(CommandError, "already the LSGD root"):
+            load_lsg(adopt_root=state.external_id)
+        district = Organization.objects.create(
+            name="Cuddalore", org_type="govt", parent=state
+        )
+        with self.assertRaisesMessage(CommandError, "No active top-level"):
+            load_lsg(adopt_root=district.external_id)
+        state.refresh_from_db()
+        self.assertNotIn("care_tn_hierarchy", state.metadata)
+
     def test_dry_run_and_invalid_inputs(self):
         load_lsg(dry_run=True)
         for row in (

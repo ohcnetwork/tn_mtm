@@ -5,6 +5,7 @@ from rest_framework import serializers
 
 from care.emr.models.patient import Patient
 from care.emr.resources.patient.spec import GenderChoices
+from care.users.models import User
 from care_tn.household_status import VISIT_STATUSES
 from care_tn.models import (
     HOUSEHOLD_TAG_MAX_LENGTH,
@@ -15,6 +16,15 @@ from care_tn.models import (
 )
 
 
+class UserSummarySerializer(serializers.ModelSerializer):
+    id = serializers.UUIDField(source="external_id", read_only=True)
+
+    class Meta:
+        model = User
+        fields = ("id", "username", "first_name", "last_name")
+        read_only_fields = fields
+
+
 class HouseholdSerializer(serializers.ModelSerializer):
     id = serializers.UUIDField(source="external_id", read_only=True)
     organization = serializers.UUIDField(
@@ -22,6 +32,9 @@ class HouseholdSerializer(serializers.ModelSerializer):
     )
     facility = serializers.UUIDField(
         source="facility.external_id", read_only=True, allow_null=True
+    )
+    family_head = serializers.UUIDField(
+        source="family_head.external_id", read_only=True, allow_null=True
     )
     latitude = serializers.DecimalField(
         max_digits=22,
@@ -44,6 +57,7 @@ class HouseholdSerializer(serializers.ModelSerializer):
         child=serializers.CharField(max_length=HOUSEHOLD_TAG_MAX_LENGTH),
         required=False,
     )
+    updated_by = UserSummarySerializer(read_only=True)
 
     class Meta:
         model = Household
@@ -52,9 +66,23 @@ class HouseholdSerializer(serializers.ModelSerializer):
             "organization",
             "facility",
             "address",
+            "village_name",
+            "taluk_name",
+            "district_name",
+            "ration_shop_code",
+            "family_head",
             "tags",
             "latitude",
             "longitude",
+            "modified_date",
+            "updated_by",
+        )
+        # PDS details and the family head come from PDS imports only.
+        read_only_fields = (
+            "village_name",
+            "taluk_name",
+            "district_name",
+            "ration_shop_code",
         )
 
     def validate(self, attrs):
@@ -108,9 +136,14 @@ class PatientSummarySerializer(serializers.ModelSerializer):
 
 class HouseholdPatientSerializer(PatientSummarySerializer):
     relationship = serializers.CharField(read_only=True, allow_null=True)
+    name_tamil = serializers.CharField(read_only=True, allow_null=True)
 
     class Meta(PatientSummarySerializer.Meta):
-        fields = (*PatientSummarySerializer.Meta.fields, "relationship")
+        fields = (
+            *PatientSummarySerializer.Meta.fields,
+            "relationship",
+            "name_tamil",
+        )
         read_only_fields = fields
 
 
@@ -123,6 +156,10 @@ class HouseholdStatsRequestSerializer(serializers.Serializer):
 class HouseholdListFilterSerializer(serializers.Serializer):
     address = serializers.CharField(required=False, allow_blank=True, max_length=120)
     visit_status = serializers.ChoiceField(choices=VISIT_STATUSES, required=False)
+    ordering = serializers.ChoiceField(
+        choices=("address", "-address", "modified_date", "-modified_date"),
+        required=False,
+    )
 
 
 class OrganizationHouseholdStatsSerializer(serializers.Serializer):
@@ -135,6 +172,18 @@ class OrganizationHouseholdStatsSerializer(serializers.Serializer):
 
 class HouseholdStatsResponseSerializer(serializers.Serializer):
     results = OrganizationHouseholdStatsSerializer(many=True)
+
+
+class AreaHouseholdStatsSerializer(OrganizationHouseholdStatsSerializer):
+    name = serializers.CharField()
+
+
+class FacilityHouseholdStatsSerializer(serializers.Serializer):
+    total = serializers.IntegerField(min_value=0)
+    verified = serializers.IntegerField(min_value=0)
+    not_verified = serializers.IntegerField(min_value=0)
+    not_visited = serializers.IntegerField(min_value=0)
+    areas = AreaHouseholdStatsSerializer(many=True)
 
 
 class NHMHouseholdImportRequestSerializer(serializers.Serializer):
@@ -190,6 +239,7 @@ class PDSMemberPreviewSerializer(serializers.Serializer):
     date_of_birth = serializers.DateField(allow_null=True)
     phone_number = serializers.CharField(allow_blank=True)
     relationship = serializers.CharField(allow_blank=True)
+    name_tamil = serializers.CharField(allow_blank=True, required=False)
 
 
 class PDSHouseholdPreviewSerializer(serializers.Serializer):

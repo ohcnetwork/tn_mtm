@@ -1,5 +1,6 @@
 from importlib.resources import files
 from pathlib import Path
+from uuid import UUID
 
 from django.core.management.base import BaseCommand
 
@@ -15,6 +16,15 @@ class Command(BaseCommand):
             "--dry-run",
             action="store_true",
             help="Validate and summarize the CSV without accessing the database.",
+        )
+        parser.add_argument(
+            "--adopt-root",
+            type=UUID,
+            metavar="ORGANIZATION_ID",
+            help=(
+                "Use this existing top-level organization (for example Care's "
+                "'Tamil Nadu' tree) as the LSGD root and match its children by name."
+            ),
         )
 
     def handle(self, *args, **options):
@@ -33,7 +43,7 @@ class Command(BaseCommand):
         if options["dry_run"]:
             return
 
-        counts = import_organizations(geography)
+        counts = import_organizations(geography, adopt_root=options["adopt_root"])
         self.stdout.write(
             self.style.SUCCESS(
                 f"Created {counts['created']:,}, updated {counts['updated']:,}, "

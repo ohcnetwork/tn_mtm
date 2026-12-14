@@ -22,6 +22,8 @@ The December 2026 snapshot includes 38 districts, 397 unions, 12,571 Grama Panch
 
 The importer preserves LGD identifiers in `metadata.care_tn_geography`. Examples include `lgd:district:570` for Cuddalore and `lgd:body:6425` for Annagramam. The six Sozhanganur ward numbers with paired source codes retain both codes. The import is transactional and preserves UUIDs, local display names and unrelated metadata on reruns. A conflicting parent, ambiguous match or deleted record stops the import. The old 2019 street snapshot and command have been retired. Existing trees, households and memberships stay in place. Existing installations should review their organization links before switching to LSGD.
 
+Care can already hold the same LGD tree under another root, such as **Tamil Nadu**. Run `import_tn_lsg --adopt-root ORGANIZATION_UUID` to make that root the LSGD root. The import then matches its children by name and adds the LGD keys instead of creating a second tree. The option refuses a root that is not top-level or active, belongs to another hierarchy, or would compete with an existing LSGD root. Rehearse it on a copy first: every matched organization gains `metadata.care_tn_geography`.
+
 Rebuild the snapshot from [Care's audited data](https://github.com/ohcnetwork/care/tree/515af3eb49e75257fc219b5321b1582a70edacac/data/tn_lsg), which combines the 14 December 2026 LGD export with rural ward records from 8 December. Run this from the plug checkout.
 
 ```sh
@@ -106,7 +108,7 @@ All paths are relative to `/api/care_tn/organizations/{organization_id}/househol
 | POST | `lookup-ration-card/` | Preview a PDS household using its 12-digit ration card number |
 | POST | `import-pds/` | Save the reviewed PDS household and its members together (`import-aadhaar/` also remains available) |
 
-The list endpoints accept `limit` and `offset` and return `{"count": ..., "results": [...]}`. Household records contain `id`, `organization`, `facility`, `address`, `tags`, `latitude` and `longitude`. The `facility` is a Care facility UUID or `null`. The API returns it but does not change it. Scripts set `Household.facility` directly. Patient summaries contain `id`, `name`, `gender`, `year_of_birth` and the PDS `relationship` when available.
+The list endpoints accept `limit` and `offset` and return `{"count": ..., "results": [...]}`. Household records contain `id`, `organization`, `facility`, `address`, the PDS details below, `family_head`, `tags`, `latitude` and `longitude`. The `facility` is a Care facility UUID or `null`. The API returns it but does not change it. Scripts set `Household.facility` directly. Patient summaries contain `id`, `name`, `gender`, `year_of_birth` and the PDS `relationship` when available.
 
 The household list also accepts `address` for case-insensitive address search and `visit_status` with `not_visited`, `not_verified`, or `verified`. Search and status filters apply before pagination within the selected organization. Households with both visit tags count as verified in lists and stats.
 
@@ -205,6 +207,76 @@ The lookup identifier travels in the request body to Care, then in the URL path 
 ### Troubleshoot provider failures
 
 NHM ration-shop import and the two PDS lookup methods call separate endpoints on the same SFDB host. For a `502` from Care, check the response `detail` and `code`, or search the API logs for `Household provider failure`. The diagnostic distinguishes network, TLS, timeout, upstream HTTP status, response format and signature failures. For a `503`, check the specified Care API configuration or the preview cache. The diagnostic reports the failure category and upstream HTTP status where available. For NHM, the dry-run command above can also be run inside the deployed API container to check its network and configuration.
+
+## Bulk import households
+
+`POST /api/care_tn/imports/households/` creates or updates up to 200 PDS households, their member patients, the household's facility, each member's primary facility and each member's smart card identifier. Organizations are named by LGD key (`lgd:body:222320`) or Care UUID, and facilities by `extensions.core.slug` (`tn-annagramam-hsc-aviyanur`) or Care UUID. One payload therefore works on any instance that has run `import_tn_lsg` and `import_tn_facilities`. The `care_import.py` script in the PDS workspace (`mtm-experiments`) builds payloads from PDS data and sends them in batches.
+
+```json
+{
+  "dry_run": false,
+  "move": false,
+  "update_address": false,
+  "households": [{
+    "ref": "any client reference",
+    "card_number": "000000000000",
+    "organization": "lgd:body:222320",
+    "facility": "tn-annagramam-hsc-aviyanur",
+    "address": "12 Example Street",
+    "village_name": "Example Village",
+    "taluk_name": "Example Taluk",
+    "district_name": "Cuddalore",
+    "ration_shop_code": "16XX001PN",
+    "tags": ["PDS import"],
+    "members": [{
+      "name": "Example Person",
+      "name_tamil": "",
+      "gender": "female",
+      "date_of_birth": "1980-01-15",
+      "phone_number": "9876543210",
+      "relationship": "Family Head"
+    }]
+  }]
+}
+```
+
+| Option | Default | Effect |
+| --- | --- | --- |
+| `dry_run` | `true` | Do all the work, report it, then roll it back |
+| `move` | `false` | Move a household found in another organization. Members whose geographic organization was the old one move with it, and tags are recreated in the new organization |
+| `update_address` | `false` | Replace the address of existing households. Staff may have corrected it, so it is kept by default |
+
+Each household is processed and committed on its own, so one failure does not affect the others. The response has a `summary` of status counts and one result per household with its `ref`, `status`, Care `household` UUID and counts of `patients_created`, `members_matched`, `members_updated`, `primary_facilities_set` and `identifiers_set`.
+
+| Status | Meaning |
+| --- | --- |
+| `created`, `updated`, `unchanged` | Saved. A rerun of the same payload reports `unchanged` |
+| `invalid` | The `detail` names the problem, for example an unknown organization, no valid contact number in the family, or two members with the same name and date of birth |
+| `forbidden` | The caller lacks import access in that organization, or in the household's current organization when moving |
+| `conflict` | The family belongs to a household in another organization (without `move`) or a deleted one, or an existing member's patient is no longer visible |
+| `busy` | Another patient registration held Care's patient creation lock for over 10 seconds, or a concurrent import created the same family. Retry the household |
+| `error` | A database constraint failed. The `detail` names the constraint. Retrying sends it again |
+
+Households are identified by the keyed hash of the card number, like the PDS lookup screens. A later ration-card lookup in the UI updates the imported household instead of creating another. Members are identified by name and date of birth within the family, and a member without a valid contact number uses the family's first valid number. Aadhaar is never stored. The bulk import records the smart card number on each member as the **Smart card (PDS)** instance identifier. Anyone who can view the patient can see it. The household keeps only the keyed hash, and the PDS lookup screens do not set the identifier. Existing patients keep their details; only the PDS member's relationship and Tamil name are updated. Tags are added and never removed. Supplied PDS details replace the stored ones. Omitting `facility` keeps the household's facility and `null` clears it. Members get the household's facility as their primary facility.
+
+The caller needs `can_import_tn_households`, `can_create_patient` and `can_list_patients` in each target organization or an ancestor. `sync_permissions_roles` grants the import permission to **Administrator**. `PDS_IDENTITY_KEY` must be set and the smart card identifier must exist, or the endpoint returns 503. Use the same key the instance's PDS lookups use.
+
+`python manage.py create_tn_patient_identifiers` creates the smart card identifier once per instance. It is an active instance-level configuration with system `urn:care_tn:pds:smart-card`, matched by that system on each instance. It is not unique, since a family shares the number. It is auto-maintained, so Care does not let staff edit it, and patient search by it is off. Reruns report the existing configuration.
+
+`POST /api/care_tn/imports/references/` with `{"organizations": [...], "facilities": [...]}` reports which references resolve on this instance, with their Care UUIDs, and whether `PDS_IDENTITY_KEY` and the smart card identifier are configured. Use it to check a target before importing.
+
+### PDS household details
+
+Households store the PDS `village_name`, `taluk_name`, `district_name` and `ration_shop_code`. `family_head` is the Care UUID of the member whose PDS relationship is **Family Head**, or `null` when the card names none. Care recalculates it whenever an import or membership change alters the members. Each PDS member stores its `relationship` and `name_tamil`. The household API returns these fields read-only, and the household patient list adds `name_tamil`. The PDS lookup screens save the same details. A relationship of `NULL` from PDS is stored as blank.
+
+### Set up a new instance
+
+1. Install the plug, then run `python manage.py migrate` and `python manage.py sync_permissions_roles`.
+2. Set a stable `PDS_IDENTITY_KEY` of at least 32 characters and restart the API.
+3. Load the LGD tree: `python manage.py import_tn_lsg`. If Care's own Tamil Nadu tree is already present, add `--adopt-root` with its UUID.
+4. Create the facilities: `python manage.py import_tn_facilities --created-by USERNAME`.
+5. Create the smart card identifier: `python manage.py create_tn_patient_identifiers`.
+6. From the PDS workspace, run `care_import.py check`, then `care_import.py push` for a dry run, then `care_import.py push --apply`.
 
 ## Patient primary facility
 

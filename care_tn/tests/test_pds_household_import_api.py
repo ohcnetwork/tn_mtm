@@ -382,6 +382,7 @@ class PDSHouseholdImportAPITests(APITestCase):
                     "date_of_birth": "1990-06-20",
                     "phone_number": "+919876543210",
                     "relationship": "Head",
+                    "name_tamil": "",
                 },
                 {
                     "name": "Example Child",
@@ -389,6 +390,7 @@ class PDSHouseholdImportAPITests(APITestCase):
                     "date_of_birth": "2012-12-25",
                     "phone_number": "+919876543210",
                     "relationship": "Son",
+                    "name_tamil": "",
                 },
             ],
         )

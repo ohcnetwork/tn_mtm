@@ -27,6 +27,30 @@ def patients_in_organization(patients, organization_id):
     return patients.filter(geographic_membership | models.Exists(assignments))
 
 
+FAMILY_HEAD = "family head"
+
+
+def is_family_head(relationship):
+    return normalize("NFC", relationship or "").strip().casefold() == FAMILY_HEAD
+
+
+def refresh_family_head(household):
+    """Recompute the household's cached family head from PDS member relationships."""
+    heads = [
+        member.patient_id
+        for member in PDSHouseholdMember.objects.filter(
+            household=household, patient__in=household.patients.all()
+        ).order_by("pk")
+        if is_family_head(member.relationship)
+    ]
+    head_id = heads[0] if heads else None
+    if household.family_head_id != head_id:
+        household.family_head_id = head_id
+        household.save(update_fields=["family_head", "modified_date"])
+        return True
+    return False
+
+
 class HouseholdTag(models.Model):
     organization = models.ForeignKey(
         "emr.Organization", on_delete=models.CASCADE, related_name="+"
@@ -61,6 +85,19 @@ class Household(EMRBaseModel):
         related_name="+",
     )
     address = models.TextField()
+    # PDS details kept as supplied by the source, for display and filtering.
+    village_name = models.CharField(max_length=200, blank=True, default="")
+    taluk_name = models.CharField(max_length=200, blank=True, default="")
+    district_name = models.CharField(max_length=200, blank=True, default="")
+    ration_shop_code = models.CharField(max_length=20, blank=True, default="")
+    # Cached from the member whose PDS relationship is "Family Head".
+    family_head = models.ForeignKey(
+        "emr.Patient",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="+",
+    )
     latitude = models.DecimalField(
         max_digits=22, decimal_places=16, null=True, blank=True
     )
@@ -112,6 +149,7 @@ class PDSHouseholdMember(models.Model):
     )
     source_key = models.CharField(max_length=64, editable=False)
     relationship = models.CharField(max_length=100, blank=True)
+    name_tamil = models.CharField(max_length=200, blank=True, default="")
 
     class Meta:
         constraints = [

@@ -314,11 +314,43 @@ def apply_batch(batch, geography, parents, keys, counts):
         counts["updated"] += len(updated)
 
 
+def adopt_lsg_root(external_id):
+    """Make an existing top-level organization the LSGD root.
+
+    Care can already hold the same LGD tree under a root with another name, such as
+    "Tamil Nadu". Adopting that root lets the import match the tree by name instead
+    of building a second copy.
+    """
+    roots = Organization._base_manager.filter(  # noqa: SLF001
+        org_type="govt", parent__isnull=True
+    )
+    root = roots.select_for_update().filter(external_id=external_id).first()
+    if root is None or root.deleted or not root.active:
+        msg = f"No active top-level government organization has ID {external_id}"
+        raise CommandError(msg)
+    if root.metadata.get("care_tn_hierarchy") not in (None, "lsgd"):
+        msg = f"{root.name} already belongs to another hierarchy"
+        raise CommandError(msg)
+    others = roots.filter(
+        Q(metadata__care_tn_hierarchy="lsgd") | Q(name__iexact=LSG_ROOT[1])
+    ).exclude(pk=root.pk)
+    if others.exists():
+        msg = "Another top-level organization is already the LSGD root"
+        raise CommandError(msg)
+    if root.metadata.get("care_tn_hierarchy") != "lsgd":
+        root.metadata = {**root.metadata, "care_tn_hierarchy": "lsgd"}
+        root.modified_date = timezone.now()
+        root.save(update_fields=["metadata", "modified_date"])
+    return root
+
+
 @transaction.atomic
-def import_organizations(geography):
+def import_organizations(geography, adopt_root=None):
     if connection.vendor == "postgresql":
         with connection.cursor() as cursor:
             cursor.execute("SELECT pg_advisory_xact_lock(%s)", [ROOTS_LOCK_ID])
+    if adopt_root is not None:
+        adopt_lsg_root(adopt_root)
     counts = Counter()
     parents = {}
     keys = imported_organizations()

@@ -23,7 +23,11 @@ from care.emr.models.tag_config import TagConfig
 from care.facility.models.facility import Facility
 from care.security.authorization import AuthorizationController, AuthorizationHandler
 from care.utils.pagination.care_pagination import CareLimitOffsetPagination
-from care_tn.household_stats import household_stats, organizations_with_household_access
+from care_tn.household_stats import (
+    facility_household_stats,
+    household_stats,
+    organizations_with_household_access,
+)
 from care_tn.household_status import filter_by_visit_status
 from care_tn.models import (
     Household,
@@ -31,6 +35,7 @@ from care_tn.models import (
     PDSHouseholdMember,
     normalize_household_tag,
     patients_in_organization,
+    refresh_family_head,
 )
 from care_tn.nhm_households import (
     NHMImportError,
@@ -42,6 +47,7 @@ from care_tn.nhm_households import (
 from care_tn.permissions import HouseholdPermissions
 from care_tn.provider_errors import HouseholdProviderUnavailable
 from care_tn.serializers import (
+    FacilityHouseholdStatsSerializer,
     HouseholdListFilterSerializer,
     HouseholdPatientSerializer,
     HouseholdSerializer,
@@ -196,6 +202,8 @@ def filter_households(households, query_params):
             tags__organization_id=F("organization_id"),
             tags__normalized_name=tag,
         )
+    if ordering := filters.validated_data.get("ordering"):
+        households = households.order_by(ordering, "-id")
     return households
 
 
@@ -216,6 +224,15 @@ def households_with_access(households, user):
     return households.filter(
         Q(organization_id__in=organizations)
         | Q(organization__parent_cache__overlap=organizations)
+    )
+
+
+def facility_households(facility_id, user):
+    facility = get_object_or_404(Facility.objects.all(), external_id=facility_id)
+    # A facility's households can span organizations. Include only those the
+    # user can already see through household access in their organization.
+    return households_with_access(
+        Household.objects.filter(facility=facility, organization__deleted=False), user
     )
 
 
@@ -247,7 +264,7 @@ class HouseholdViewSet(HouseholdOrganizationAccess, ModelViewSet):
             return Household.objects.none()
         households = Household.objects.filter(
             organization=self.organization
-        ).select_related("organization", "facility")
+        ).select_related("organization", "facility", "family_head", "updated_by")
         if self.action == "list":
             households = filter_households(households, self.request.query_params)
         if self.action in ("list", "retrieve"):
@@ -291,19 +308,19 @@ class HouseholdViewSet(HouseholdOrganizationAccess, ModelViewSet):
     @action(detail=True, methods=["get"])
     def patients(self, request, *args, **kwargs):
         household = self.get_object()
-        relationship = (
-            PDSHouseholdMember.objects.filter(
-                household=household, patient_id=OuterRef("pk")
-            )
-            .exclude(relationship="")
-            .order_by("-pk")
-            .values("relationship")[:1]
-        )
+        members = PDSHouseholdMember.objects.filter(
+            household=household, patient_id=OuterRef("pk")
+        ).order_by("-pk")
+        relationship = members.exclude(relationship="").values("relationship")[:1]
+        name_tamil = members.exclude(name_tamil="").values("name_tamil")[:1]
         patients = (
             self.filter_visible_patients(
                 self.organization_patients(household.patients.all())
             )
-            .annotate(relationship=Subquery(relationship))
+            .annotate(
+                relationship=Subquery(relationship),
+                name_tamil=Subquery(name_tamil),
+            )
             .order_by("name", "pk")
         )
         page = self.paginate_queryset(patients)
@@ -328,6 +345,7 @@ class HouseholdViewSet(HouseholdOrganizationAccess, ModelViewSet):
             self.filter_visible_patients(patients), external_id=patient_id
         )
         household.patients.add(patient)
+        refresh_family_head(household)
         return Response(status=status.HTTP_204_NO_CONTENT)
 
     @extend_schema(request=None, responses={204: None})
@@ -342,6 +360,7 @@ class HouseholdViewSet(HouseholdOrganizationAccess, ModelViewSet):
         )
         if patient is not None:
             household.patients.remove(patient)
+            refresh_family_head(household)
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
@@ -358,19 +377,19 @@ class FacilityHouseholdListView(ListAPIView):
     def get_queryset(self):
         if getattr(self, "swagger_fake_view", False):
             return Household.objects.none()
-        facility = get_object_or_404(
-            Facility.objects.all(), external_id=self.kwargs["facility_id"]
-        )
-        # A facility's households can span organizations. List only those the
-        # user can already see through household access in their organization.
-        households = households_with_access(
-            Household.objects.filter(facility=facility, organization__deleted=False),
-            self.request.user,
-        )
+        households = facility_households(self.kwargs["facility_id"], self.request.user)
         households = filter_households(households, self.request.query_params)
-        return households.select_related("organization", "facility").prefetch_related(
-            "tags"
-        )
+        return households.select_related(
+            "organization", "facility", "family_head", "updated_by"
+        ).prefetch_related("tags")
+
+
+class FacilityHouseholdStatsView(APIView):
+    @extend_schema(responses=FacilityHouseholdStatsSerializer)
+    def get(self, request, facility_id):
+        households = facility_households(facility_id, request.user)
+        result = FacilityHouseholdStatsSerializer(facility_household_stats(households))
+        return Response(result.data)
 
 
 @extend_schema_view(
