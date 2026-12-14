@@ -23,7 +23,9 @@ from care_tn.models import (
     Household,
     HouseholdTag,
     PatientPrimaryFacility,
+    FacilityRationShop,
     PDSHouseholdMember,
+    RationShop,
 )
 from care_tn.pds_households import PDSHousehold, PDSMember
 from care_tn.pds_import import create_pds_preview, preview_key, save_pds_preview
@@ -104,6 +106,13 @@ class HouseholdImportAPITests(APITestCase):
         )
         cls.facility = cls.make_facility("HSC A", "tn-test-hsc-a")
         cls.other_facility = cls.make_facility("HSC B", "tn-test-hsc-b")
+        for facility, code in (
+            (cls.facility, "16XX001PN"),
+            (cls.other_facility, "16XX002PN"),
+        ):
+            FacilityRationShop.objects.create(
+                facility=facility, ration_shop=RationShop.objects.create(code=code)
+            )
         cls.grant(cls.staff, cls.district, *IMPORT_PERMISSIONS)
         cls.grant(cls.outsider, cls.district, "can_manage_tn_households")
         cls.smart_card, _ = ensure_smart_card_config()
@@ -225,7 +234,14 @@ class HouseholdImportAPITests(APITestCase):
                 },
             )
         )
-        self.assertEqual(str(response.data["family_head"]), str(head.external_id))
+        self.assertEqual(response.data["family_head"], "Example Head")
+        self.assertEqual(response.data["smart_card_number"], CARD)
+        households = reverse(
+            "tn-household-list", kwargs={"organization_id": self.village.external_id}
+        )
+        for card, expected in ((CARD, 1), ("000111222999", 0)):
+            found = self.client.get(households, {"smart_card_number": card})
+            self.assertEqual(found.data["count"], expected, found.data)
         self.assertEqual(response.data["ration_shop_code"], "16XX001PN")
         response = self.client.get(
             reverse(
@@ -418,6 +434,68 @@ class HouseholdImportAPITests(APITestCase):
         self.assertEqual(Patient.objects.count(), 2)
         self.assertEqual(PDSHouseholdMember.objects.count(), 2)
 
+    def test_lookup_import_saves_like_the_bulk_import(self):
+        # A family imported only through a lookup gets the same links.
+        family = PDSHousehold(
+            card_number="000111222999",
+            address="9 Lookup Street",
+            district="Sample District",
+            taluk="Sample Taluk",
+            village="Sample Village",
+            pincode=None,
+            ration_shop_code="16XX001PN",
+            members=(
+                PDSMember(
+                    name="Lookup Head",
+                    gender="female",
+                    date_of_birth=date(1975, 2, 2),
+                    phone_number="+919876543211",
+                    relationship="Family Head",
+                    # An Aadhaar lookup's masked reference no longer changes keys.
+                    source_reference="4321",
+                    name_tamil=TAMIL_HEAD,
+                ),
+            ),
+        )
+        with patch("care_tn.pds_import.fetch_pds_household", return_value=family):
+            preview = create_pds_preview(
+                self.village, self.admin, aadhaar="222222222222"
+            )
+        stored = cache.get(preview_key(preview["token"]))
+        household = save_pds_preview(self.village, self.admin, deepcopy(stored), {})
+        head = household.patients.get()
+        self.assertEqual(household.family_head, head)
+        self.assertEqual(household.facility, self.facility)
+        self.assertEqual(household.ration_shop_code, "16XX001PN")
+        self.assertEqual(
+            PatientPrimaryFacility.objects.get(patient=head).facility, self.facility
+        )
+        self.assertEqual(
+            PatientIdentifier.objects.get(patient=head, config=self.smart_card).value,
+            "000111222999",
+        )
+        # The bulk import recognises the same family and member.
+        payload = household_payload(
+            card="000111222999",
+            address="9 Lookup Street",
+            tags=[],
+            members=[
+                {
+                    "name": "Lookup Head",
+                    "gender": "female",
+                    "date_of_birth": "1975-02-02",
+                    "phone_number": "9876543211",
+                    "relationship": "Family Head",
+                    "name_tamil": TAMIL_HEAD,
+                }
+            ],
+        )
+        [result] = self.apply([payload])
+        self.assertEqual(result["status"], "unchanged", result)
+        self.assertEqual(
+            PDSHouseholdMember.objects.filter(household=household).count(), 1
+        )
+
     def test_missing_identity_key_is_unavailable(self):
         with patch.dict(os.environ, {"PDS_IDENTITY_KEY": ""}):
             response = self.post([household_payload()], dry_run=False)
@@ -426,15 +504,48 @@ class HouseholdImportAPITests(APITestCase):
 
     def test_busy_patient_lock_asks_for_a_retry(self):
         with (
-            patch("care_tn.household_import.LOCK_WAIT_SECONDS", 0),
+            patch("care_tn.pds_import.LOCK_WAIT_SECONDS", 0),
             patch(
-                "care_tn.household_import.PatientCreateLock.acquire",
+                "care_tn.pds_import.PatientCreateLock.acquire",
                 side_effect=ObjectLocked,
             ),
         ):
             [result] = self.apply([household_payload()])
         self.assertEqual(result["status"], "busy")
         self.assertFalse(Household.objects.exists())
+
+    def test_facility_link_requires_a_mapped_shop(self):
+        results = self.apply(
+            [
+                household_payload("other-hsc-shop", ration_shop_code="16xx002pn"),
+                household_payload("no-shop", card="000111222340", ration_shop_code=""),
+                household_payload(
+                    "no-facility",
+                    card="000111222341",
+                    facility=None,
+                    ration_shop_code="16XX009PN",
+                ),
+            ]
+        )
+        self.assertEqual(
+            {item["ref"]: item["status"] for item in results},
+            {
+                "other-hsc-shop": "invalid",
+                "no-shop": "invalid",
+                "no-facility": "created",
+            },
+        )
+        response = self.client.get(
+            reverse("tn-ration-shop-list"), {"facility": "tn-test-hsc-b"}
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertEqual(
+            [
+                (row["ration_shop_code"], row["households"])
+                for row in response.data["results"]
+            ],
+            [("16XX002PN", 0)],
+        )
 
     def test_batch_limits(self):
         response = self.post([household_payload()] * 201)

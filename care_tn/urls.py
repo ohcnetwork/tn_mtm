@@ -2,7 +2,11 @@ from django.db import transaction
 from django.urls import path
 from rest_framework.routers import SimpleRouter
 
-from care_tn.import_views import HouseholdImportView, ImportReferencesView
+from care_tn.import_views import (
+    FacilityRationShopViewSet,
+    HouseholdImportView,
+    ImportReferencesView,
+)
 from care_tn.pds_views import (
     PDSHouseholdImportView,
     PDSHouseholdLookupView,
@@ -24,6 +28,7 @@ router.register(
     basename="tn-household",
 )
 router.register("people", PatientPrimaryFacilityViewSet, basename="tn-people")
+router.register("ration-shops", FacilityRationShopViewSet, basename="tn-ration-shop")
 urlpatterns = [
     path("households/stats/", HouseholdStatsView.as_view(), name="tn-household-stats"),
     path(

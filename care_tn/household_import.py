@@ -9,33 +9,22 @@ Households are identified by the same keyed hashes as the PDS lookup screens, so
 later ration-card lookup in the UI finds the imported household and its members.
 """
 
-import time
 from collections import Counter
 from uuid import UUID
 
 from django.conf import settings
 from django.db import IntegrityError, transaction
 from rest_framework import serializers
-from rest_framework.exceptions import APIException, ValidationError
-from rest_framework.status import HTTP_503_SERVICE_UNAVAILABLE
+from rest_framework.exceptions import PermissionDenied, ValidationError
 
-from care.emr.locks.billing import PatientCreateLock
 from care.emr.models.organization import Organization
-from care.emr.models.patient import Patient
 from care.emr.resources.patient.spec import GenderChoices
 from care.facility.models.facility import Facility
 from care.security.authorization import AuthorizationHandler
 from care.security.permissions.patient import PatientPermissions
 from care.utils.lock import ObjectLocked
-from care_tn.identifiers import set_smart_card, smart_card_config
-from care_tn.models import (
-    HOUSEHOLD_TAG_MAX_LENGTH,
-    Household,
-    PatientPrimaryFacility,
-    PDSHouseholdMember,
-    normalize_household_tag,
-    refresh_family_head,
-)
+from care_tn.identifiers import require_smart_card_config, smart_card_config
+from care_tn.models import HOUSEHOLD_TAG_MAX_LENGTH, normalize_shop_code
 from care_tn.pds_households import (
     MAX_ADDRESS_LENGTH,
     MAX_MEMBERS,
@@ -43,24 +32,22 @@ from care_tn.pds_households import (
 )
 from care_tn.pds_import import (
     PDS_DETAIL_FIELDS,
+    UNSET,
+    PDSFamily,
     PDSImportConflict,
-    apply_pds_details,
     complete_members,
-    family_source_key,
+    fill_member_phones,
     identity_secret,
-    member_source_key,
-    normalize_phone,
-    save_members,
+    patient_create_lock,
+    save_pds_family,
 )
 from care_tn.permissions import HouseholdPermissions
 from care_tn.provider_errors import HouseholdProviderUnavailable
-from care_tn.serializers import HouseholdSerializer
+from care_tn.ration_shops import facility_shops
 
 MAX_BATCH = 200
 MAX_TAGS = 20
 MAX_REFERENCES = 2000
-LOCK_WAIT_SECONDS = 10
-LOCK_RETRY_DELAY = 0.2
 IMPORT_PERMISSIONS = (
     HouseholdPermissions.can_import_tn_households.name,
     PatientPermissions.can_create_patient.name,
@@ -77,16 +64,6 @@ STATUSES = (
     "busy",
     "error",
 )
-UNSET = object()
-
-
-class SmartCardIdentifierUnavailable(APIException):
-    status_code = HTTP_503_SERVICE_UNAVAILABLE
-    default_detail = (
-        "The smart card patient identifier is not configured. "
-        "Run `python manage.py create_tn_patient_identifiers`."
-    )
-    default_code = "smart_card_identifier_unavailable"
 
 
 class ImportMemberSerializer(serializers.Serializer):
@@ -142,6 +119,9 @@ class ImportHouseholdSerializer(serializers.Serializer):
     members = ImportMemberSerializer(
         many=True, allow_empty=False, max_length=MAX_MEMBERS
     )
+
+    def validate_ration_shop_code(self, value):
+        return normalize_shop_code(value)
 
 
 class HouseholdImportRequestSerializer(serializers.Serializer):
@@ -267,51 +247,36 @@ def describe_references(data):
     }
 
 
-def acquire_patient_lock():
-    # Care's patient creation lock fails at once when held, so wait briefly.
-    lock = PatientCreateLock()
-    deadline = time.monotonic() + LOCK_WAIT_SECONDS
-    while True:
-        try:
-            lock.acquire()
-        except ObjectLocked:
-            if time.monotonic() >= deadline:
-                raise ItemError(
-                    "busy", "Another patient registration is in progress. Retry."
-                ) from None
-            time.sleep(LOCK_RETRY_DELAY)
-        else:
-            return lock
-
-
-def result(ref, status, household=None, counts=None, primary=0, detail=None):
+def result(ref, status, household=None, counts=None, detail=None):
     counts = counts or {}
     return {
         "ref": ref,
         "status": status,
-        "identifiers_set": counts.get("identifiers", 0),
         "household": household.external_id if household else None,
         "patients_created": counts.get("created", 0),
         "members_matched": counts.get("matched", 0),
         "members_updated": counts.get("member_updated", 0),
-        "primary_facilities_set": primary,
+        "primary_facilities_set": counts.get("primary_facilities", 0),
+        "identifiers_set": counts.get("identifiers", 0),
         "detail": detail,
     }
 
 
 class HouseholdImporter:
+    """Validates bulk payloads and saves each family through save_pds_family."""
+
     def __init__(self, user, *, dry_run=True, move=False, update_address=False):
         self.user = user
         self.dry_run = dry_run
         self.move = move
         self.update_address = update_address
-        self.secret = identity_secret()
-        self.smart_card = smart_card_config()
-        if self.smart_card is None:
-            raise SmartCardIdentifierUnavailable
+        # Fail the whole request early when the instance is not set up.
+        identity_secret()
+        require_smart_card_config()
         self.organizations = {}
         self.facilities = {}
         self.access = {}
+        self.shops = {}
 
     def run(self, items):
         if not self.dry_run:
@@ -340,10 +305,32 @@ class HouseholdImporter:
             raise ItemError("invalid", {"facility": ["Unknown or ambiguous facility."]})
         return facility
 
-    def check_access(self, organization):
+    def check_ration_shop(self, facility, code):
+        # A household joins a facility only through a shop that facility serves.
+        if facility.pk not in self.shops:
+            self.shops[facility.pk] = facility_shops(facility)
+        if not code:
+            raise ItemError(
+                "invalid",
+                {"ration_shop_code": ["Required to link the household to a facility."]},
+            )
+        if code not in self.shops[facility.pk]:
+            raise ItemError(
+                "invalid",
+                {
+                    "ration_shop_code": [
+                        f"Shop {code} is not mapped to {facility.name}."
+                    ]
+                },
+            )
+
+    def can_import_into(self, organization):
         if organization.pk not in self.access:
             self.access[organization.pk] = has_import_access(self.user, organization)
-        if not self.access[organization.pk]:
+        return self.access[organization.pk]
+
+    def check_access(self, organization):
+        if not self.can_import_into(organization):
             raise ItemError(
                 "forbidden",
                 f"You cannot import households into {organization.name}.",
@@ -361,66 +348,61 @@ class HouseholdImporter:
             facility = UNSET
             if "facility" in item:
                 facility = item["facility"] and self.facility(item["facility"])
-            family_key, member_keys, members = self.prepare_members(item)
-            return self.save(
-                ref, item, organization, facility, family_key, member_keys, members
-            )
+            if facility is not UNSET and facility is not None:
+                self.check_ration_shop(facility, item.get("ration_shop_code", ""))
+            family = self.family(item)
         except ItemError as error:
             return result(ref, error.status, detail=error.detail)
+        return self.save(ref, item, family, organization, facility)
 
-    def prepare_members(self, item):
-        family_key = family_source_key(item["card_number"], self.secret)
-        member_keys = [
-            member_source_key(
-                family_key, None, member["name"], member["date_of_birth"], self.secret
-            )
-            for member in item["members"]
-        ]
-        if len(set(member_keys)) != len(member_keys):
-            raise ItemError(
-                "invalid",
-                {"members": ["Two members share a name and date of birth."]},
-            )
-        phones = [normalize_phone(member["phone_number"]) for member in item["members"]]
-        shared_phone = next((phone for phone in phones if phone), "")
-        members = [
-            {
-                "name": member["name"],
-                "gender": member["gender"],
-                "date_of_birth": member["date_of_birth"],
-                "phone_number": phone or shared_phone,
-                "relationship": member["relationship"],
-                "name_tamil": member["name_tamil"],
-            }
-            for member, phone in zip(item["members"], phones, strict=True)
-        ]
+    def family(self, item):
+        members = fill_member_phones(
+            [
+                {
+                    "name": member["name"],
+                    "gender": member["gender"],
+                    "date_of_birth": member["date_of_birth"],
+                    "phone_number": member["phone_number"],
+                    "relationship": member["relationship"],
+                    "name_tamil": member["name_tamil"],
+                }
+                for member in item["members"]
+            ]
+        )
         try:
             members = complete_members(members, (), item["phone_number"] or None)
         except ValidationError as error:
             raise ItemError("invalid", error.detail) from None
-        return family_key, member_keys, members
+        return PDSFamily(
+            card_number=item["card_number"],
+            address=item["address"],
+            members=members,
+            # Supplied PDS details replace stored ones; omitted ones are kept.
+            details={key: item[key] for key in PDS_DETAIL_FIELDS if key in item},
+            pincode=int(item["pincode"]) if item["pincode"] else None,
+        )
 
-    def save(self, ref, item, organization, facility, family_key, member_keys, members):
-        lock = acquire_patient_lock()
+    def save(self, ref, item, family, organization, facility):
         try:
-            with transaction.atomic():
-                household, status = self.upsert_household(
-                    item, organization, facility, family_key
-                )
-                pincode = int(item["pincode"]) if item["pincode"] else None
-                counts = save_members(
-                    household, organization, self.user, member_keys, members, pincode
-                )
-                family_head_changed = refresh_family_head(household)
-                primary = self.link_primary_facility(household, member_keys)
-                counts["identifiers"] = set_smart_card(
-                    self.member_patients(household, member_keys),
-                    item["card_number"],
-                    self.smart_card,
+            with patient_create_lock(), transaction.atomic():
+                household, status, counts = save_pds_family(
+                    family,
+                    organization,
                     self.user,
+                    facility=facility,
+                    tags=item["tags"],
+                    replace_address=self.update_address,
+                    move=self.move,
+                    can_move=self.can_import_into,
                 )
+        except ObjectLocked:
+            return result(
+                ref, "busy", detail="Another patient registration is in progress."
+            )
         except PDSImportConflict as error:
             return result(ref, "conflict", detail=str(error.detail))
+        except PermissionDenied as error:
+            return result(ref, "forbidden", detail=str(error.detail))
         except ValidationError as error:
             return result(ref, "invalid", detail=error.detail)
         except IntegrityError as error:
@@ -437,122 +419,7 @@ class HouseholdImporter:
                 "error",
                 detail=f"Database constraint {constraint or '(unknown)'} failed.",
             )
-        finally:
-            lock.release()
-        if status == "unchanged" and (
-            family_head_changed
-            or primary
-            or any(
-                counts[key]
-                for key in ("created", "matched", "member_updated", "identifiers")
-            )
-        ):
-            status = "updated"
-        return result(ref, status, household, counts, primary)
-
-    def upsert_household(self, item, organization, facility, family_key):
-        # PDS details are owned by the source: supplied values replace stored ones.
-        details = {field: item[field] for field in PDS_DETAIL_FIELDS if field in item}
-        household = (
-            Household._base_manager.select_for_update()  # noqa: SLF001
-            .filter(pds_family_key=family_key)
-            .first()
-        )
-        if household is None:
-            serializer = HouseholdSerializer(
-                data={"address": item["address"], "tags": item["tags"]}
-            )
-            serializer.is_valid(raise_exception=True)
-            household = serializer.save(
-                organization=organization,
-                facility=None if facility is UNSET else facility,
-                pds_family_key=family_key,
-                created_by=self.user,
-                updated_by=self.user,
-                **details,
-            )
-            return household, "created"
-
-        if household.deleted:
-            raise ItemError(
-                "conflict", "This PDS family is linked to a deleted household."
-            )
-        changed = False
-        if household.organization_id != organization.pk:
-            if not self.move:
-                raise ItemError(
-                    "conflict",
-                    "This PDS family belongs to a household in another organization.",
-                )
-            self.check_access(household.organization)
-            self.move_household(household, organization)
-            changed = True
-
-        updates = {}
-        if self.update_address and household.address != item["address"]:
-            updates["address"] = item["address"]
-        current = household.tag_names
-        known = {normalize_household_tag(name) for name in current}
-        added = [
-            name for name in item["tags"] if normalize_household_tag(name) not in known
-        ]
-        if added:
-            updates["tags"] = [*current, *added]
-        if updates:
-            serializer = HouseholdSerializer(household, data=updates, partial=True)
-            serializer.is_valid(raise_exception=True)
-            household = serializer.save(updated_by=self.user)
-            changed = True
-
-        if apply_pds_details(household, details):
-            changed = True
-        if facility is not UNSET and household.facility_id != (
-            facility and facility.pk
-        ):
-            household.facility = facility
-            household.updated_by = self.user
-            household.save(update_fields=["facility", "updated_by", "modified_date"])
-            changed = True
-        return household, "updated" if changed else "unchanged"
-
-    def move_household(self, household, organization):
-        previous = household.organization
-        household.organization = organization
-        household.updated_by = self.user
-        household.save(update_fields=["organization", "updated_by", "modified_date"])
-        # Tags belong to the household's organization.
-        HouseholdSerializer.replace_tags(household, household.tag_names)
-        # Members registered at the previous location follow the household.
-        for patient in Patient.objects.filter(
-            pk__in=household.patients.values("pk"), geo_organization=previous
-        ):
-            patient.geo_organization = organization
-            patient.save()
-
-    @staticmethod
-    def member_patients(household, member_keys):
-        return list(
-            PDSHouseholdMember.objects.filter(
-                household=household, source_key__in=member_keys
-            ).values_list("patient_id", flat=True)
-        )
-
-    def link_primary_facility(self, household, member_keys):
-        if household.facility_id is None:
-            return 0
-        patient_ids = self.member_patients(household, member_keys)
-        changed = 0
-        for patient_id in patient_ids:
-            link, created = PatientPrimaryFacility.objects.get_or_create(
-                patient_id=patient_id, defaults={"facility_id": household.facility_id}
-            )
-            if created:
-                changed += 1
-            elif link.facility_id != household.facility_id:
-                link.facility_id = household.facility_id
-                link.save(update_fields=["facility", "modified_date"])
-                changed += 1
-        return changed
+        return result(ref, status, household, counts)
 
 
 def summarize(results):

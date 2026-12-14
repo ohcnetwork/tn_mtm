@@ -44,6 +44,7 @@ from care_tn.nhm_households import (
     new_nhm_households,
     save_nhm_households,
 )
+from care_tn.pds_import import family_source_key, identity_secret
 from care_tn.permissions import HouseholdPermissions
 from care_tn.provider_errors import HouseholdProviderUnavailable
 from care_tn.serializers import (
@@ -196,6 +197,11 @@ def filter_households(households, query_params):
         households = households.filter(address__icontains=address)
     if visit_status := filters.validated_data.get("visit_status"):
         households = filter_by_visit_status(households, visit_status)
+    if card := filters.validated_data.get("smart_card_number"):
+        # Households keep only the keyed hash of their card number.
+        households = households.filter(
+            pds_family_key=family_source_key(card, identity_secret())
+        )
     tag = normalize_household_tag(query_params.get("tag", ""))
     if tag:
         households = households.filter(
