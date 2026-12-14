@@ -1,54 +1,54 @@
 # Care Tamil Nadu
 
-This Care backend plug manages households and their patient memberships. A household belongs to one Care organization, and its address is the only required field in the request body. The organization comes from the URL and cannot be changed through the household API.
+This Care plug loads local government organizations and facilities for Tamil Nadu. It also manages households and their patient memberships. A household belongs to one Care organization. Its address is the only required field in the request body. The organization comes from the URL and cannot be changed through the household API.
 
-## Create the organization hierarchy roots
+## Load local government organizations
 
-Run this from the Care checkout with the plug registered:
-
-```sh
-python manage.py create_tn_organization_roots
-```
-
-The command creates **Revenue**, **LSGD**, and **Health** as separate top-level government organizations and prints their Care UUIDs. Reruns report the existing roots with the same UUIDs. Matching existing roots retain their settings. The command reports ambiguous or soft-deleted matches and rolls back the batch. The geography import remains a separate command for the workbook's Tamil Nadu tree.
-
-## Import Tamil Nadu geography
-
-With the plug registered and Care's database migrated, run this from the Care checkout:
+Run these commands from the Care checkout with the plug installed and migrations applied.
 
 ```sh
-python manage.py import_tn_geography --dry-run
-python manage.py import_tn_geography
+python manage.py import_tn_lsg --dry-run
+python manage.py import_tn_lsg
 ```
 
-From the Tamil Nadu workspace, run the same import in the backend container:
+The first command validates the bundled [Tamil Nadu LGD snapshot](care_tn/data/tamil_nadu_lsg.csv) without accessing the database. Use `--csv PATH` for a replacement in the same parent-first format. The second command imports the snapshot under the **LSGD** government root, creating it if needed. To provision the separate **Revenue** and **Health** roots too, run `python manage.py create_tn_organization_roots`.
 
-```sh
-./.agent/compose.sh exec backend python manage.py import_tn_geography
-```
-
-The command reads the bundled [tamil_nadu_geography.csv](care_tn/data/tamil_nadu_geography.csv). The dry run validates the full CSV and shows counts without touching the database. The import writes the tree in one transaction and reports created, updated and unchanged rows. Reruns match stable source keys and retain Care UUIDs. A source key that would move an existing organization or match a soft-deleted record fails the import.
-
-The CSV comes from the `Master 03 08042019 0033` worksheet in `TN Geo Mapping.xlsx`. It creates 320,017 organization records, including 32 source districts and 203,593 streets. The current government directory lists 38 districts. [Government district directory](https://igod.gov.in/sg/TN/E042/organizations)
-
-| Area | Care organization hierarchy after the state and district |
+| Area | Path below LSGD |
 | --- | --- |
-| Rural | Block Panchayat → Village Panchayat → Habitation → Street |
-| Urban | Corporation, Municipality or Town Panchayat → Ward where identified → Locality where supplied → Street |
+| Rural | District → Block Panchayat → Grama Panchayat → electoral ward, displayed as Habitation N |
+| Urban | District → Corporation, Municipality or Town Panchayat → electoral ward with its original urban label |
 
-The tree follows Care's government organization metadata conventions. Tamil Nadu's Rural Development and Panchayat Raj Department places habitations within Village Panchayats. The Local Government Directory describes urban wards, the distinct rural panchayat tiers and the separate revenue hierarchy. [Tamil Nadu Rural Development and Panchayat Raj](https://tnrd.tn.gov.in/schemes/st_thai.php) · [Local Government Directory](https://panchayat.gov.in/lgd/)
+The December 2026 snapshot includes 38 districts, 397 unions, 12,571 Grama Panchayats, 650 urban bodies and 111,490 ward rows. The total is 125,147 organizations including the root. It retains 93 Grama Panchayats and one Town Panchayat with no ward data, and four unions without linked Grama Panchayats. No children are invented. The numbered rural labels do not identify named settlements.
 
-The 385 source blocks match the state's 2019–20 count of Panchayat Unions or Block Panchayats. The workbook groups streets under 13,610 rural panchayat identifiers scoped to their blocks. The same policy note counts 12,524 Village Panchayats, so these imported groupings reflect the workbook's mappings. [Tamil Nadu 2019–20 policy note](https://www.tnrd.tn.gov.in/policynotes/42%20-%20RDPR%20-%20POLICY%20NOTE%20-%202019%20-%20ENGLISH.pdf#page=54)
+The importer preserves LGD identifiers in `metadata.care_tn_geography`. Examples include `lgd:district:570` for Cuddalore and `lgd:body:6425` for Annagramam. The six Sozhanganur ward numbers with paired source codes retain both codes. The import is transactional and preserves UUIDs, local display names and unrelated metadata on reruns. A conflicting parent, ambiguous match or deleted record stops the import. The old 2019 street snapshot and command have been retired. Existing trees, households and memberships stay in place. Existing installations should review their organization links before switching to LSGD.
 
-Twelve streets have a missing or non-single ward in the workbook. They attach to the closest identified parent and retain the available ward value in source metadata. Street metadata also preserves available health and revenue references, since HUDs, PHCs, HSCs, taluks and revenue villages are separate from the local-government tree. Workbook identifiers are retained as source identifiers. [Tamil Nadu Health and Family Welfare Department](https://nhm.tn.gov.in/wp-content/uploads/2026/06/NCD-GO.-Ms.-No.-91-HFW-EAP-II-2-dept_11.pdf)
-
-Two workbook GIDs for Perur Town Panchayat (13824 and 14030) map to one organization. The underlying street keeps its original GID. [Coimbatore district local body register](https://coimbatore.nic.in/local-bodies/)
-
-To regenerate the CSV from that workbook, run this from the plug repository:
+Rebuild the snapshot from [Care's audited data](https://github.com/ohcnetwork/care/tree/515af3eb49e75257fc219b5321b1582a70edacac/data/tn_lsg), which combines the 14 December 2026 LGD export with rural ward records from 8 December. Run this from the plug checkout.
 
 ```sh
-python scripts/build_geography_csv.py "/path/to/TN Geo Mapping.xlsx" care_tn/data/tamil_nadu_geography.csv
+python scripts/build_lsg_csv.py /path/to/care/data/tn_lsg care_tn/data/tamil_nadu_lsg.csv
 ```
+
+## Create Annagramam facilities
+
+The bundled [facility register](care_tn/data/annagramam_facilities.csv) includes the 29 named Health Sub-Centres from the Annagramam pilot's HSC Mapping sheet. The five Nellikuppam sectors are excluded. Use `--csv PATH` to supply a reviewed UTF-8 CSV with the same columns. The first dry run checks the file and extension schema. The second also checks the user, geographic links and existing facilities.
+
+```sh
+python manage.py import_tn_facilities --dry-run
+python manage.py import_tn_facilities --dry-run --created-by YOUR_CARE_USERNAME
+python manage.py import_tn_facilities --created-by YOUR_CARE_USERNAME --mapping-csv hsc_ids.csv
+```
+
+Use an active Care account with permission to create facilities. Care makes this account the administrator of each new facility. The optional mapping file must be a new path. It lists `facility_slug`, `facility_uuid` and `status`. Join other records on the slug, for example `tn-annagramam-hsc-aviyanur`. Keep the slug stable even if spelling changes. The PHC slug is a reference only. This command does not create PHCs or assign patients.
+
+Care stores the import metadata in the facility's `extensions` field. If a deployment specifies a restrictive `CORE_EXTENSIONS_FACILITY_WRITE` schema, check that it allows these keys. The two slug columns must match the JSON.
+
+```json
+{"core":{"slug":"tn-annagramam-hsc-aviyanur","facility_kind":"HSC","phc_slug":"tn-annagramam-phc-oraiyur"}}
+```
+
+Care has no dedicated HSC type, so the CSV uses `Other` with `facility_kind` set to `HSC`. Facilities start with public listing disabled and no declared features. The pilot describes catchments and omits verified site addresses. The register uses locality-level addresses and links to Cuddalore district using `geo_key`. Supply a more precise LSG key when confirmed. PIN codes and phone numbers are blank. The command calls Care's model save method, which permits an unknown PIN and provisions the administration organization. The standard API requires an integer PIN.
+
+The command creates missing facilities in one transaction and reuses matching facilities without changing their details or granting new permissions. A duplicate name or slug, conflicting identity, inactive record or missing geography stops the batch. To change existing facilities, use Care's normal editing workflow.
 
 ## Install in Care
 

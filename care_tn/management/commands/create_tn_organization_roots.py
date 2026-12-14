@@ -3,8 +3,9 @@ from django.core.management.base import BaseCommand, CommandError
 from django.db import connection, transaction
 from django.db.models import Q
 
+from care_tn.geography import ROOTS_LOCK_ID
+
 HIERARCHIES = (("revenue", "Revenue"), ("lsgd", "LSGD"), ("health", "Health"))
-ROOTS_LOCK_ID = 0x43415245544E4F52
 
 
 class Command(BaseCommand):
