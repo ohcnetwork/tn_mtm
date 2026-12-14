@@ -87,7 +87,7 @@ Care returns results for organizations the caller can view or manage, including 
 
 `GET /api/care_tn/facilities/{facility_id}/households/` lists the households linked to a Care facility. It returns the same paginated household records and accepts the same `address`, `visit_status` and `tag` filters as the organization household list. A `tag` matches households in any organization with that label.
 
-A facility's households can belong to several organizations. The list includes a household only when the caller has `can_view_tn_households` or `can_manage_tn_households` in its organization or one of its ancestors. Facility roles alone do not grant access. An unknown or deleted facility returns 404.
+A facility's households can belong to several organizations. Any role in any of the facility's organizations lets the caller see all of them. Household permissions in a government organization do not grant access to the facility list. A caller without facility access gets 403, and an unknown or deleted facility returns 404.
 
 `GET /api/care_tn/facilities/{facility_id}/households/stats/` counts the same households for the status tabs. It returns `total`, `verified`, `not_verified` and `not_visited`, and `areas` with the same counts per owning organization, including its `organization` UUID and `name`. Areas are sorted by name. A household tagged both **Address verified** and **Visited, not verified** counts as verified.
 

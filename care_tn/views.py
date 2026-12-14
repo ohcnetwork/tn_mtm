@@ -17,7 +17,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework.viewsets import ModelViewSet, ReadOnlyModelViewSet
 
-from care.emr.models.organization import Organization, OrganizationUser
+from care.emr.models.organization import FacilityOrganizationUser, Organization
 from care.emr.models.patient import Patient
 from care.emr.models.tag_config import TagConfig
 from care.facility.models.facility import Facility
@@ -213,33 +213,18 @@ def filter_households(households, query_params):
     return households
 
 
-def households_with_access(households, user):
-    if user.is_superuser:
-        return households
-    roles = AuthorizationHandler().get_role_from_permissions(
-        [
-            HouseholdPermissions.can_view_tn_households.name,
-            HouseholdPermissions.can_manage_tn_households.name,
-        ]
-    )
-    organizations = list(
-        OrganizationUser.objects.filter(user=user, role_id__in=roles).values_list(
-            "organization_id", flat=True
-        )
-    )
-    return households.filter(
-        Q(organization_id__in=organizations)
-        | Q(organization__parent_cache__overlap=organizations)
-    )
-
-
 def facility_households(facility_id, user):
     facility = get_object_or_404(Facility.objects.all(), external_id=facility_id)
-    # A facility's households can span organizations. Include only those the
-    # user can already see through household access in their organization.
-    return households_with_access(
-        Household.objects.filter(facility=facility, organization__deleted=False), user
-    )
+    # Membership in any of the facility's organizations gives access to all
+    # of its households, whichever government organization they belong to.
+    if not (
+        user.is_superuser
+        or FacilityOrganizationUser.objects.filter(
+            user=user, organization__facility=facility
+        ).exists()
+    ):
+        raise PermissionDenied("You do not have access to this facility")
+    return Household.objects.filter(facility=facility, organization__deleted=False)
 
 
 @extend_schema_view(
