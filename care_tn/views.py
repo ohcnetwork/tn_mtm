@@ -319,12 +319,15 @@ class HouseholdViewSet(HouseholdOrganizationAccess, ModelViewSet):
             )
             .order_by("name", "pk")
         )
+        context = {"facility": household.facility}
         page = self.paginate_queryset(patients)
         if page is not None:
             return self.get_paginated_response(
-                HouseholdPatientSerializer(page, many=True).data
+                HouseholdPatientSerializer(page, many=True, context=context).data
             )
-        return Response(HouseholdPatientSerializer(patients, many=True).data)
+        return Response(
+            HouseholdPatientSerializer(patients, many=True, context=context).data
+        )
 
     @extend_schema(request=None, responses={204: None})
     @action(

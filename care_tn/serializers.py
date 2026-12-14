@@ -15,6 +15,7 @@ from care_tn.models import (
     HouseholdTag,
     PatientPrimaryFacility,
     normalize_household_tag,
+    patient_tag_names,
 )
 
 
@@ -159,14 +160,20 @@ class PatientSummarySerializer(serializers.ModelSerializer):
 class HouseholdPatientSerializer(PatientSummarySerializer):
     relationship = serializers.CharField(read_only=True, allow_null=True)
     name_tamil = serializers.CharField(read_only=True, allow_null=True)
+    tags = serializers.SerializerMethodField()
 
     class Meta(PatientSummarySerializer.Meta):
         fields = (
             *PatientSummarySerializer.Meta.fields,
             "relationship",
             "name_tamil",
+            "tags",
         )
         read_only_fields = fields
+
+    def get_tags(self, patient) -> list[str]:
+        # Instance tags, and the tags of the household's facility when it has one.
+        return patient_tag_names(patient, self.context.get("facility"))
 
 
 class HouseholdStatsRequestSerializer(serializers.Serializer):
