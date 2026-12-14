@@ -5,6 +5,9 @@ find the configuration by its system URI, so each instance can create its own
 copy with ``manage.py create_tn_patient_identifiers``.
 """
 
+from rest_framework.exceptions import APIException
+from rest_framework.status import HTTP_503_SERVICE_UNAVAILABLE
+
 from care.emr.models.patient import (
     Patient,
     PatientIdentifier,
@@ -18,6 +21,15 @@ from care.emr.resources.patient_identifier.spec import (
 )
 
 SMART_CARD_SYSTEM = "urn:care_tn:pds:smart-card"
+
+
+class SmartCardIdentifierUnavailable(APIException):
+    status_code = HTTP_503_SERVICE_UNAVAILABLE
+    default_detail = (
+        "The smart card patient identifier is not configured. "
+        "Run `python manage.py create_tn_patient_identifiers`."
+    )
+    default_code = "smart_card_identifier_unavailable"
 
 
 def smart_card_definition():
@@ -51,6 +63,13 @@ def smart_card_config():
         smart_card_configs().filter(status=PatientIdentifierStatus.active.value)[:2]
     )
     return configs[0] if len(configs) == 1 else None
+
+
+def require_smart_card_config():
+    config = smart_card_config()
+    if config is None:
+        raise SmartCardIdentifierUnavailable
+    return config
 
 
 def ensure_smart_card_config():

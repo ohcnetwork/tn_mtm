@@ -126,3 +126,16 @@ def facility_shops(facility):
             "ration_shop__code", flat=True
         )
     )
+
+
+def facility_for_shop(code):
+    """The one facility serving the shop, or None when no facility or several do."""
+    code = normalize_shop_code(code)
+    if not code:
+        return None
+    links = list(
+        FacilityRationShop.objects.filter(
+            ration_shop__code=code, facility__deleted=False
+        ).select_related("facility")[:2]
+    )
+    return links[0].facility if len(links) == 1 else None

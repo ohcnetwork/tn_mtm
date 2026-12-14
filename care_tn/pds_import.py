@@ -1,7 +1,11 @@
 import json
 import os
 import re
+import time
 from collections import Counter
+from contextlib import contextmanager
+from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from unicodedata import normalize
 from uuid import uuid4
 
@@ -15,7 +19,7 @@ from django.views.decorators.debug import sensitive_variables
 from pydantic import TypeAdapter
 from pydantic import ValidationError as PydanticValidationError
 from rest_framework import status
-from rest_framework.exceptions import APIException, ValidationError
+from rest_framework.exceptions import APIException, PermissionDenied, ValidationError
 
 from care.emr.locks.billing import PatientCreateLock
 from care.emr.models.organization import Organization
@@ -25,9 +29,13 @@ from care.emr.resources.patient_identifier.default_expression_evaluator import (
     evaluate_patient_instance_default_values,
 )
 from care.security.authorization import AuthorizationController
+from care.utils.lock import ObjectLocked
+from care_tn.identifiers import require_smart_card_config, set_smart_card
 from care_tn.models import (
     Household,
+    PatientPrimaryFacility,
     PDSHouseholdMember,
+    normalize_household_tag,
     patients_in_organization,
     refresh_family_head,
 )
@@ -38,9 +46,13 @@ from care_tn.pds_households import (
     fetch_pds_household_by_ration_card,
 )
 from care_tn.provider_errors import HouseholdProviderUnavailable, ProviderFailure
+from care_tn.ration_shops import facility_for_shop
 from care_tn.serializers import HouseholdSerializer
 
 PREVIEW_TTL = 600
+LOCK_WAIT_SECONDS = 10
+LOCK_RETRY_DELAY = 0.2
+UNSET = object()
 MIN_IDENTITY_KEY_LENGTH = 32
 MAX_PHONE_LENGTH = 14
 PHONE_NUMBER = TypeAdapter(PhoneNumber)
@@ -126,7 +138,9 @@ def family_source_key(card_number, secret):
 
 
 def member_source_key(family_key, source_reference, name, date_of_birth, secret):
-    # Ration-card lookups and bulk imports have no Aadhaar reference (None).
+    # Every import path passes None: members are known by name and date of birth
+    # within the family. Members saved by Aadhaar lookups before that used the
+    # last four Aadhaar digits; save_members re-keys them when they next match.
     return source_key(
         "member",
         (family_key, source_reference, canonical(name), str(date_of_birth or "")),
@@ -151,41 +165,31 @@ def create_pds_preview(
         if aadhaar is not None
         else fetch_pds_household_by_ration_card(ration_card_number)
     )
-    family_key = family_source_key(family.card_number, secret)
-    member_keys = [
-        member_source_key(
-            family_key,
-            member.source_reference,
-            member.name,
-            member.date_of_birth,
-            secret,
-        )
-        for member in family.members
-    ]
-    if len(set(member_keys)) != len(member_keys):
+    members = fill_member_phones(
+        [
+            {
+                "name": member.name,
+                "gender": member.gender,
+                "date_of_birth": member.date_of_birth,
+                "phone_number": member.phone_number,
+                "relationship": member.relationship or "",
+                "name_tamil": member.name_tamil or "",
+            }
+            for member in family.members
+        ]
+    )
+    try:
+        family_identity(family.card_number, members, secret)
+    except ValidationError:
         message = "PDS returned members whose identities could not be distinguished."
-        raise PDSLookupError(message, failure=ProviderFailure.RESPONSE)
-
-    phones = [normalize_phone(member.phone_number) for member in family.members]
-    shared_phone = next((phone for phone in phones if phone), "")
-    members = [
-        {
-            "name": member.name,
-            "gender": member.gender,
-            "date_of_birth": member.date_of_birth,
-            "phone_number": phone or shared_phone,
-            "relationship": member.relationship or "",
-            "name_tamil": member.name_tamil or "",
-        }
-        for member, phone in zip(family.members, phones, strict=True)
-    ]
+        raise PDSLookupError(message, failure=ProviderFailure.RESPONSE) from None
     token = uuid4()
     stored = {
         "organization_id": organization.pk,
         "user_id": user.pk,
         "household_id": household_id,
-        "family_key": family_key,
-        "member_keys": member_keys,
+        # Saved on each member as the smart card identifier when confirmed.
+        "card_number": family.card_number,
         # Keep the area layout so previously cached previews remain readable.
         "area": (
             canonical(family.district),
@@ -265,31 +269,6 @@ def complete_members(members, details, phone_number):
     return completed
 
 
-def find_import_target(organization, preview):
-    all_households = Household._base_manager.select_for_update()  # noqa: SLF001
-    registered = all_households.filter(pds_family_key=preview["family_key"]).first()
-    target_id = preview["household_id"]
-    if registered is not None and (
-        registered.deleted
-        or registered.organization_id != organization.pk
-        or (target_id is not None and registered.external_id != target_id)
-    ):
-        raise PDSImportConflict
-    if target_id is None or registered is not None:
-        return registered
-
-    target = get_object_or_404(
-        Household.objects.select_for_update(),
-        organization=organization,
-        external_id=target_id,
-    )
-    if target.pds_family_key is not None:
-        raise PDSImportConflict(
-            "This household is already linked to a different PDS family."
-        )
-    return target
-
-
 def patient_details(name, birth_date, phone):
     return canonical(name), birth_date, normalize_phone(phone)
 
@@ -333,6 +312,11 @@ def save_members(household, organization, user, member_keys, members, pincode):
         for member in members
     ]
     incoming_counts = Counter(incoming_details)
+    current_keys = set(member_keys)
+    legacy = {}
+    for entry in source_members.values():
+        if entry.source_key not in current_keys:
+            legacy.setdefault(entry.patient_id, entry)
     imported_ids = []
     for key, member, details in zip(
         member_keys, members, incoming_details, strict=True
@@ -362,6 +346,14 @@ def save_members(household, organization, user, member_keys, members, pincode):
         if len(matches) == 1 and incoming_counts[details] == 1:
             patient = matches[0]
             counts["matched"] += 1
+            if (entry := legacy.pop(patient.pk, None)) is not None:
+                # Saved earlier under another key, such as an Aadhaar-based one.
+                entry.source_key = key
+                entry.relationship = member["relationship"] or entry.relationship
+                entry.name_tamil = member.get("name_tamil") or entry.name_tamil
+                entry.save(update_fields=["source_key", "relationship", "name_tamil"])
+                imported_ids.append(patient.pk)
+                continue
         else:
             counts["created"] += 1
             patient = Patient.objects.create(
@@ -392,46 +384,279 @@ def save_members(household, organization, user, member_keys, members, pincode):
     return counts
 
 
+@dataclass
+class PDSFamily:
+    """A PDS family ready to save, from a lookup preview or a bulk import.
+
+    `members` hold `name`, `name_tamil`, `gender`, `date_of_birth`,
+    `phone_number` and `relationship`, already completed by complete_members.
+    `details` holds the PDS household details to store; omitted keys are kept.
+    """
+
+    card_number: str
+    address: str
+    members: list
+    details: dict = dataclass_field(default_factory=dict)
+    pincode: int | None = None
+
+
+def fill_member_phones(members):
+    """Members without a valid number use the family's first valid number."""
+    phones = [normalize_phone(member.get("phone_number")) for member in members]
+    shared = next((phone for phone in phones if phone), "")
+    return [
+        {**member, "phone_number": phone or shared}
+        for member, phone in zip(members, phones, strict=True)
+    ]
+
+
+def family_identity(card_number, members, secret):
+    """The family's source key and one key per member, in member order."""
+    family_key = family_source_key(card_number, secret)
+    member_keys = [
+        member_source_key(
+            family_key, None, member["name"], member["date_of_birth"], secret
+        )
+        for member in members
+    ]
+    if len(set(member_keys)) != len(member_keys):
+        raise ValidationError(
+            {"members": ["Two members share a name and date of birth."]}
+        )
+    return family_key, member_keys
+
+
+@contextmanager
+def patient_create_lock(wait=None):
+    """Care's patient creation lock, waiting briefly instead of failing at once."""
+    lock = PatientCreateLock()
+    deadline = time.monotonic() + (LOCK_WAIT_SECONDS if wait is None else wait)
+    while True:
+        try:
+            lock.acquire()
+            break
+        except ObjectLocked:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(LOCK_RETRY_DELAY)
+    try:
+        yield
+    finally:
+        lock.release()
+
+
+def find_family_household(organization, family_key, household_id, *, move, can_move):
+    """The household to save the family into, or None to create one."""
+    registered = (
+        Household._base_manager.select_for_update()  # noqa: SLF001
+        .filter(pds_family_key=family_key)
+        .first()
+    )
+    if registered is not None:
+        if registered.deleted:
+            raise PDSImportConflict("This PDS family is linked to a deleted household.")
+        if household_id is not None and registered.external_id != household_id:
+            raise PDSImportConflict
+        if registered.organization_id != organization.pk:
+            if not move:
+                raise PDSImportConflict(
+                    "This PDS family belongs to a household in another organization."
+                )
+            if can_move is not None and not can_move(registered.organization):
+                raise PermissionDenied(
+                    f"You cannot move households out of {registered.organization.name}."
+                )
+        return registered
+    if household_id is None:
+        return None
+    target = get_object_or_404(
+        Household.objects.select_for_update(),
+        organization=organization,
+        external_id=household_id,
+    )
+    if target.pds_family_key is not None:
+        raise PDSImportConflict(
+            "This household is already linked to a different PDS family."
+        )
+    return target
+
+
+def move_household(household, organization, user):
+    previous = household.organization
+    household.organization = organization
+    household.updated_by = user
+    household.save(update_fields=["organization", "updated_by", "modified_date"])
+    # Tags belong to the household's organization.
+    HouseholdSerializer.replace_tags(household, household.tag_names)
+    # Members registered at the previous location follow the household.
+    for patient in Patient.objects.filter(
+        pk__in=household.patients.values("pk"), geo_organization=previous
+    ):
+        patient.geo_organization = organization
+        patient.save()
+
+
+def link_primary_facility(household, patient_ids):
+    if household.facility_id is None:
+        return 0
+    changed = 0
+    for patient_id in patient_ids:
+        link, created = PatientPrimaryFacility.objects.get_or_create(
+            patient_id=patient_id, defaults={"facility_id": household.facility_id}
+        )
+        if created:
+            changed += 1
+        elif link.facility_id != household.facility_id:
+            link.facility_id = household.facility_id
+            link.save(update_fields=["facility", "modified_date"])
+            changed += 1
+    return changed
+
+
+@sensitive_variables("family")
+def save_pds_family(
+    family,
+    organization,
+    user,
+    *,
+    household_id=None,
+    facility=UNSET,
+    tags=(),
+    replace_address=False,
+    coordinates=None,
+    move=False,
+    can_move=None,
+):
+    """Create or update the household for a PDS family and everything linked to it.
+
+    Every PDS import saves through here: the Aadhaar and ration-card lookups and
+    the bulk import. It saves the household and its PDS details, the members and
+    their relationships, the family head, the facility and each member's primary
+    facility, and the smart card identifier. Call it with patient_create_lock()
+    held, inside a transaction.
+
+    `facility` UNSET keeps the household's facility, filling an empty one from
+    the ration shop when exactly one facility serves that shop. None clears it.
+    Returns (household, status, counts) with status "created", "updated" or
+    "unchanged".
+    """
+    secret = identity_secret()
+    smart_card = require_smart_card_config()
+    family_key, member_keys = family_identity(
+        family.card_number, family.members, secret
+    )
+    organization = get_object_or_404(
+        Organization.objects.select_for_update(no_key=True), pk=organization.pk
+    )
+    household = find_family_household(
+        organization, family_key, household_id, move=move, can_move=can_move
+    )
+    updates = dict(coordinates or {})
+    if household is None:
+        serializer = HouseholdSerializer(
+            data={"address": family.address, "tags": list(tags), **updates}
+        )
+        serializer.is_valid(raise_exception=True)
+        household = serializer.save(
+            organization=organization,
+            facility=None if facility is UNSET else facility,
+            pds_family_key=family_key,
+            created_by=user,
+            updated_by=user,
+            **family.details,
+        )
+        status = "created"
+    else:
+        changed = False
+        if household.organization_id != organization.pk:
+            move_household(household, organization, user)
+            changed = True
+        if replace_address and household.address != family.address:
+            updates["address"] = family.address
+        current = household.tag_names
+        known = {normalize_household_tag(name) for name in current}
+        added = [name for name in tags if normalize_household_tag(name) not in known]
+        if added:
+            updates["tags"] = [*current, *added]
+        if updates or household.pds_family_key is None:
+            serializer = HouseholdSerializer(household, data=updates, partial=True)
+            serializer.is_valid(raise_exception=True)
+            household = serializer.save(pds_family_key=family_key, updated_by=user)
+            changed = True
+        if apply_pds_details(household, family.details):
+            changed = True
+        if facility is not UNSET and household.facility_id != (
+            facility and facility.pk
+        ):
+            household.facility = facility
+            household.updated_by = user
+            household.save(update_fields=["facility", "updated_by", "modified_date"])
+            changed = True
+        status = "updated" if changed else "unchanged"
+
+    if facility is UNSET and household.facility_id is None:
+        derived = facility_for_shop(household.ration_shop_code)
+        if derived is not None:
+            household.facility = derived
+            household.updated_by = user
+            household.save(update_fields=["facility", "updated_by", "modified_date"])
+            if status == "unchanged":
+                status = "updated"
+
+    counts = save_members(
+        household, organization, user, member_keys, family.members, family.pincode
+    )
+    family_head_changed = refresh_family_head(household)
+    patient_ids = list(
+        PDSHouseholdMember.objects.filter(
+            household=household, source_key__in=member_keys
+        ).values_list("patient_id", flat=True)
+    )
+    counts["primary_facilities"] = link_primary_facility(household, patient_ids)
+    counts["identifiers"] = set_smart_card(
+        patient_ids, family.card_number, smart_card, user
+    )
+    if status == "unchanged" and (
+        family_head_changed
+        or any(
+            counts[key]
+            for key in (
+                "created",
+                "matched",
+                "member_updated",
+                "primary_facilities",
+                "identifiers",
+            )
+        )
+    ):
+        status = "updated"
+    return household, status, counts
+
+
 def save_pds_preview(organization, user, preview, data):
+    """Save a confirmed Aadhaar or ration-card lookup through save_pds_family."""
+    if "card_number" not in preview:
+        # Cached before previews kept the card number.
+        raise PDSPreviewExpired
     members = complete_members(
         preview["members"], data.get("member_details", ()), data.get("phone_number")
     )
-    updates = {
-        key: data[key] for key in ("address", "latitude", "longitude") if key in data
-    }
     pincode = preview["area"][-1]
-
-    with PatientCreateLock(), transaction.atomic():
-        organization = get_object_or_404(
-            Organization.objects.select_for_update(no_key=True), pk=organization.pk
-        )
-        household = find_import_target(organization, preview)
-        if household is None:
-            updates.setdefault("address", preview["address"])
-            serializer = HouseholdSerializer(data=updates)
-            serializer.is_valid(raise_exception=True)
-            household = serializer.save(
-                organization=organization,
-                pds_family_key=preview["family_key"],
-                created_by=user,
-                updated_by=user,
-            )
-        elif updates or household.pds_family_key is None:
-            serializer = HouseholdSerializer(household, data=updates, partial=True)
-            serializer.is_valid(raise_exception=True)
-            household = serializer.save(
-                pds_family_key=preview["family_key"], updated_by=user
-            )
-
-        # Previews cached before PDS details were stored have none.
-        apply_pds_details(household, preview.get("details", {}))
-        save_members(
-            household,
+    family = PDSFamily(
+        card_number=preview["card_number"],
+        address=data.get("address", preview["address"]),
+        members=members,
+        details=preview.get("details", {}),
+        pincode=int(pincode) if pincode is not None else None,
+    )
+    coordinates = {key: data[key] for key in ("latitude", "longitude") if key in data}
+    with patient_create_lock(), transaction.atomic():
+        household, _, _ = save_pds_family(
+            family,
             organization,
             user,
-            preview["member_keys"],
-            members,
-            int(pincode) if pincode is not None else None,
+            household_id=preview["household_id"],
+            replace_address="address" in data,
+            coordinates=coordinates,
         )
-        refresh_family_head(household)
-        return household
+    return household

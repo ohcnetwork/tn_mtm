@@ -17,6 +17,7 @@ from care.security.permissions.base import PermissionController
 from care.security.permissions.patient import PatientPermissions
 from care.security.roles.role import RoleContext
 from care.users.models import User
+from care_tn.identifiers import ensure_smart_card_config
 from care_tn.models import Household
 from care_tn.pds_households import (
     PDSHousehold,
@@ -52,6 +53,7 @@ class PDSHouseholdImportAPITests(APITestCase):
             name="Demo team", org_type="team"
         )
         cls.staff = User.objects.create_user(username="pds-household-staff")
+        ensure_smart_card_config()
         cls.admin = User.objects.create_user(
             username="pds-household-admin", is_superuser=True
         )

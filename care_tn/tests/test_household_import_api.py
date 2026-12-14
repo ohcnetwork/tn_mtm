@@ -427,6 +427,68 @@ class HouseholdImportAPITests(APITestCase):
         self.assertEqual(Patient.objects.count(), 2)
         self.assertEqual(PDSHouseholdMember.objects.count(), 2)
 
+    def test_lookup_import_saves_like_the_bulk_import(self):
+        # A family imported only through a lookup gets the same links.
+        family = PDSHousehold(
+            card_number="000111222999",
+            address="9 Lookup Street",
+            district="Sample District",
+            taluk="Sample Taluk",
+            village="Sample Village",
+            pincode=None,
+            ration_shop_code="16XX001PN",
+            members=(
+                PDSMember(
+                    name="Lookup Head",
+                    gender="female",
+                    date_of_birth=date(1975, 2, 2),
+                    phone_number="+919876543211",
+                    relationship="Family Head",
+                    # An Aadhaar lookup's masked reference no longer changes keys.
+                    source_reference="4321",
+                    name_tamil=TAMIL_HEAD,
+                ),
+            ),
+        )
+        with patch("care_tn.pds_import.fetch_pds_household", return_value=family):
+            preview = create_pds_preview(
+                self.village, self.admin, aadhaar="222222222222"
+            )
+        stored = cache.get(preview_key(preview["token"]))
+        household = save_pds_preview(self.village, self.admin, deepcopy(stored), {})
+        head = household.patients.get()
+        self.assertEqual(household.family_head, head)
+        self.assertEqual(household.facility, self.facility)
+        self.assertEqual(household.ration_shop_code, "16XX001PN")
+        self.assertEqual(
+            PatientPrimaryFacility.objects.get(patient=head).facility, self.facility
+        )
+        self.assertEqual(
+            PatientIdentifier.objects.get(patient=head, config=self.smart_card).value,
+            "000111222999",
+        )
+        # The bulk import recognises the same family and member.
+        payload = household_payload(
+            card="000111222999",
+            address="9 Lookup Street",
+            tags=[],
+            members=[
+                {
+                    "name": "Lookup Head",
+                    "gender": "female",
+                    "date_of_birth": "1975-02-02",
+                    "phone_number": "9876543211",
+                    "relationship": "Family Head",
+                    "name_tamil": TAMIL_HEAD,
+                }
+            ],
+        )
+        [result] = self.apply([payload])
+        self.assertEqual(result["status"], "unchanged", result)
+        self.assertEqual(
+            PDSHouseholdMember.objects.filter(household=household).count(), 1
+        )
+
     def test_missing_identity_key_is_unavailable(self):
         with patch.dict(os.environ, {"PDS_IDENTITY_KEY": ""}):
             response = self.post([household_payload()], dry_run=False)
@@ -435,9 +497,9 @@ class HouseholdImportAPITests(APITestCase):
 
     def test_busy_patient_lock_asks_for_a_retry(self):
         with (
-            patch("care_tn.household_import.LOCK_WAIT_SECONDS", 0),
+            patch("care_tn.pds_import.LOCK_WAIT_SECONDS", 0),
             patch(
-                "care_tn.household_import.PatientCreateLock.acquire",
+                "care_tn.pds_import.PatientCreateLock.acquire",
                 side_effect=ObjectLocked,
             ),
         ):
