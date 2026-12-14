@@ -200,6 +200,29 @@ The lookup identifier travels in the request body to Care, then in the URL path 
 
 NHM ration-shop import and the two PDS lookup methods call separate endpoints on the same SFDB host. For a `502` from Care, check the response `detail` and `code`, or search the API logs for `Household provider failure`. The diagnostic distinguishes network, TLS, timeout, upstream HTTP status, response format and signature failures. For a `503`, check the specified Care API configuration or the preview cache. The diagnostic reports the failure category and upstream HTTP status where available. For NHM, the dry-run command above can also be run inside the deployed API container to check its network and configuration.
 
+## Patient primary facility
+
+The plug stores one primary facility per patient in `care_tn.PatientPrimaryFacility`. The API only reads these records. Scripts write them, for example:
+
+```python
+PatientPrimaryFacility.objects.update_or_create(
+    patient=patient, defaults={"facility": facility}
+)
+```
+
+`GET /api/care_tn/people/` lists patients with their primary facility and returns `{"count": ..., "results": [...]}`. Each record contains `id`, `patient`, `facility` and `tags`. The patient summary contains `id`, `name`, `gender` and `year_of_birth`. The facility is its Care UUID. The tags are the labels of the patient's Care tags, including tags specific to that facility.
+
+| Query parameter | Effect |
+| --- | --- |
+| `facility` | Facility UUID |
+| `patient` | Patient UUID |
+| `tags` | Patient tag UUID. Repeat the parameter to filter by more than one tag. Both instance and facility tags match. |
+| `tags_behavior` | `any` (default) or `all` |
+| `ordering` | `created_date` or `modified_date`, with a `-` prefix for descending. The default is the most recently changed record first. |
+| `limit`, `offset` | Pagination |
+
+The list includes only patients the caller can list in Care. That access comes from `can_list_patients` in the patient's organization or one of its ancestors, or a direct patient assignment. Records whose patient or facility is deleted are omitted. `GET people/{id}/` returns one record when Care lets the caller view the patient. Otherwise it returns 404.
+
 ## Tests
 
 Run the focused suite from Care with this plug registered and a separate PostgreSQL test database:

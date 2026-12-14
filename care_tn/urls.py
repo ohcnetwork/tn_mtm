@@ -7,7 +7,12 @@ from care_tn.pds_views import (
     PDSHouseholdLookupView,
     PDSRationCardLookupView,
 )
-from care_tn.views import HouseholdStatsView, HouseholdViewSet, NHMHouseholdImportView
+from care_tn.views import (
+    HouseholdStatsView,
+    HouseholdViewSet,
+    NHMHouseholdImportView,
+    PatientPrimaryFacilityViewSet,
+)
 
 router = SimpleRouter(use_regex_path=False)
 router.register(
@@ -15,6 +20,7 @@ router.register(
     HouseholdViewSet,
     basename="tn-household",
 )
+router.register("people", PatientPrimaryFacilityViewSet, basename="tn-people")
 urlpatterns = [
     path("households/stats/", HouseholdStatsView.as_view(), name="tn-household-stats"),
     path(

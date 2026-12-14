@@ -10,6 +10,7 @@ from care_tn.models import (
     HOUSEHOLD_TAG_MAX_LENGTH,
     Household,
     HouseholdTag,
+    PatientPrimaryFacility,
     normalize_household_tag,
 )
 
@@ -85,13 +86,20 @@ class HouseholdSerializer(serializers.ModelSerializer):
         household.tags.set(tags)
 
 
-class HouseholdPatientSerializer(serializers.ModelSerializer):
+class PatientSummarySerializer(serializers.ModelSerializer):
     id = serializers.UUIDField(source="external_id", read_only=True)
-    relationship = serializers.CharField(read_only=True, allow_null=True)
 
     class Meta:
         model = Patient
-        fields = ("id", "name", "gender", "year_of_birth", "relationship")
+        fields = ("id", "name", "gender", "year_of_birth")
+        read_only_fields = fields
+
+
+class HouseholdPatientSerializer(PatientSummarySerializer):
+    relationship = serializers.CharField(read_only=True, allow_null=True)
+
+    class Meta(PatientSummarySerializer.Meta):
+        fields = (*PatientSummarySerializer.Meta.fields, "relationship")
         read_only_fields = fields
 
 
@@ -211,3 +219,24 @@ class PDSHouseholdImportRequestSerializer(HouseholdSerializer):
             message = "Supply latitude and longitude together."
             raise serializers.ValidationError(message)
         return super().validate(attrs)
+
+
+class PatientPrimaryFacilitySerializer(serializers.ModelSerializer):
+    id = serializers.UUIDField(source="external_id", read_only=True)
+    patient = PatientSummarySerializer(read_only=True)
+    facility = serializers.UUIDField(source="facility.external_id", read_only=True)
+    tags = serializers.ListField(
+        source="tag_names", child=serializers.CharField(), read_only=True
+    )
+
+    class Meta:
+        model = PatientPrimaryFacility
+        fields = ("id", "patient", "facility", "tags")
+        read_only_fields = fields
+
+
+class PatientPrimaryFacilityListFilterSerializer(serializers.Serializer):
+    facility = serializers.UUIDField(required=False)
+    patient = serializers.UUIDField(required=False)
+    tags = serializers.ListField(child=serializers.UUIDField(), required=False)
+    tags_behavior = serializers.ChoiceField(choices=("any", "all"), default="any")

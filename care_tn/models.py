@@ -1,4 +1,5 @@
 from unicodedata import normalize
+from uuid import uuid4
 
 from django.db import models
 
@@ -115,3 +116,36 @@ class PDSHouseholdMember(models.Model):
 
     def __str__(self):
         return f"Household {self.household_id}, patient {self.patient_id}"
+
+
+class PatientPrimaryFacility(models.Model):
+    """The facility a patient primarily belongs to. Set outside the plug's API."""
+
+    external_id = models.UUIDField(default=uuid4, unique=True, editable=False)
+    patient = models.OneToOneField(
+        "emr.Patient", on_delete=models.CASCADE, related_name="+"
+    )
+    facility = models.ForeignKey(
+        "facility.Facility", on_delete=models.CASCADE, related_name="+"
+    )
+    created_date = models.DateTimeField(auto_now_add=True)
+    modified_date = models.DateTimeField(auto_now=True)
+
+    @property
+    def tag_names(self):
+        from care.emr.tagging.base import (
+            PatientFacilityTagManager,
+            PatientInstanceTagManager,
+        )
+
+        tags = [
+            *PatientInstanceTagManager().render_tags(self.patient),
+            *PatientFacilityTagManager(self.facility).render_tags(self.patient),
+        ]
+        return sorted(tag["display"] for tag in tags)
+
+    class Meta:
+        ordering = ("-modified_date", "-id")
+
+    def __str__(self):
+        return f"Patient {self.patient_id}, facility {self.facility_id}"

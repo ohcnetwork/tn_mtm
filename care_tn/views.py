@@ -1,25 +1,31 @@
+import operator
+from functools import reduce
+
 from django.db import transaction
-from django.db.models import OuterRef, Subquery
+from django.db.models import OuterRef, Q, Subquery
 from django.shortcuts import get_object_or_404
 from django.utils.functional import cached_property
 from drf_spectacular.utils import OpenApiParameter, extend_schema, extend_schema_view
 from rest_framework import status
 from rest_framework.decorators import action
-from rest_framework.exceptions import APIException, PermissionDenied
+from rest_framework.exceptions import APIException, NotFound, PermissionDenied
+from rest_framework.filters import OrderingFilter
 from rest_framework.parsers import JSONParser
 from rest_framework.permissions import SAFE_METHODS
 from rest_framework.response import Response
 from rest_framework.views import APIView
-from rest_framework.viewsets import ModelViewSet
+from rest_framework.viewsets import ModelViewSet, ReadOnlyModelViewSet
 
 from care.emr.models.organization import Organization
 from care.emr.models.patient import Patient
+from care.emr.models.tag_config import TagConfig
 from care.security.authorization import AuthorizationController, AuthorizationHandler
 from care.utils.pagination.care_pagination import CareLimitOffsetPagination
 from care_tn.household_stats import household_stats, organizations_with_household_access
 from care_tn.household_status import filter_by_visit_status
 from care_tn.models import (
     Household,
+    PatientPrimaryFacility,
     PDSHouseholdMember,
     normalize_household_tag,
     patients_in_organization,
@@ -41,6 +47,8 @@ from care_tn.serializers import (
     HouseholdStatsResponseSerializer,
     NHMHouseholdImportRequestSerializer,
     NHMHouseholdImportResultSerializer,
+    PatientPrimaryFacilityListFilterSerializer,
+    PatientPrimaryFacilitySerializer,
 )
 
 
@@ -156,7 +164,7 @@ class NHMHouseholdImportView(HouseholdOrganizationAccess, APIView):
         )
 
 
-class HouseholdPagination(CareLimitOffsetPagination):
+class ListPagination(CareLimitOffsetPagination):
     def get_paginated_response_schema(self, schema):
         return {
             "type": "object",
@@ -188,7 +196,7 @@ class HouseholdPagination(CareLimitOffsetPagination):
 class HouseholdViewSet(HouseholdOrganizationAccess, ModelViewSet):
     allow_view_only = True
     serializer_class = HouseholdSerializer
-    pagination_class = HouseholdPagination
+    pagination_class = ListPagination
     lookup_field = "external_id"
     lookup_url_kwarg = "household_id"
     lookup_value_converter = "uuid"
@@ -305,3 +313,73 @@ class HouseholdViewSet(HouseholdOrganizationAccess, ModelViewSet):
         if patient is not None:
             household.patients.remove(patient)
         return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+@extend_schema_view(
+    list=extend_schema(
+        parameters=[PatientPrimaryFacilityListFilterSerializer],
+        responses=PatientPrimaryFacilitySerializer(many=True),
+    ),
+    retrieve=extend_schema(responses=PatientPrimaryFacilitySerializer),
+)
+class PatientPrimaryFacilityViewSet(ReadOnlyModelViewSet):
+    serializer_class = PatientPrimaryFacilitySerializer
+    pagination_class = ListPagination
+    filter_backends = (OrderingFilter,)
+    ordering_fields = ("created_date", "modified_date")
+    lookup_field = "external_id"
+    lookup_value_converter = "uuid"
+
+    def get_queryset(self):
+        if getattr(self, "swagger_fake_view", False):
+            return PatientPrimaryFacility.objects.none()
+        links = PatientPrimaryFacility.objects.filter(
+            patient__deleted=False, facility__deleted=False
+        ).select_related("patient", "facility")
+        if self.action != "list":
+            return links
+        # List only the patients Care itself would list for this user.
+        patients = AuthorizationController.call(
+            "get_filtered_patients", Patient.objects.all(), self.request.user
+        )
+        links = links.filter(patient__in=patients)
+        filters = PatientPrimaryFacilityListFilterSerializer(
+            data=self.request.query_params
+        )
+        filters.is_valid(raise_exception=True)
+        if facility := filters.validated_data.get("facility"):
+            links = links.filter(facility__external_id=facility)
+        if patient := filters.validated_data.get("patient"):
+            links = links.filter(patient__external_id=patient)
+        if tags := filters.validated_data.get("tags"):
+            links = self.filter_tags(
+                links, tags, filters.validated_data["tags_behavior"]
+            )
+        return links
+
+    @staticmethod
+    def filter_tags(links, tag_ids, behavior):
+        # Care stores instance tags in an array and facility tags under the
+        # facility's primary key.
+        conditions = [
+            Q(patient__instance_tags__contains=[tag_id])
+            if facility_id is None
+            else Q(patient__facility_tags__contains={str(facility_id): [tag_id]})
+            for tag_id, facility_id in TagConfig.objects.filter(
+                external_id__in=tag_ids
+            ).values_list("id", "facility_id")
+        ]
+        if not conditions or (
+            behavior == "all" and len(conditions) < len(set(tag_ids))
+        ):
+            return links.none()
+        combine = operator.or_ if behavior == "any" else operator.and_
+        return links.filter(reduce(combine, conditions))
+
+    def get_object(self):
+        link = super().get_object()
+        if not AuthorizationController.call(
+            "can_view_patient_obj", self.request.user, link.patient
+        ):
+            raise NotFound
+        return link
