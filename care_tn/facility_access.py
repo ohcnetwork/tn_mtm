@@ -1,14 +1,15 @@
 """Access that a role in a facility gives to its households and patients.
 
-Care lets facility staff see a patient only through an active encounter. HSC
-staff work with the people of their area without encounters, so a role in a
-patient's primary facility also lets the user list and view that patient.
+Care lets facility staff reach a patient only through an active encounter. HSC
+staff serve the people of their area without encounters, so a role with
+``can_list_patients`` in a patient's primary facility also lets the user list
+and view that patient. Care lets anyone who can view a patient list and open
+the patient's encounters, so HSC staff can too, as area staff can. Clinical
+data checked with ``can_view_clinical_data``, questionnaire responses and
+every change to a patient keep Care's rules.
 """
 
-from django.db.models import Q
-
 from care.emr.models.organization import FacilityOrganizationUser
-from care.emr.models.patient import Patient
 from care.security.authorization import AuthorizationController, AuthorizationHandler
 from care.security.permissions.patient import PatientPermissions
 from care_tn.models import PatientPrimaryFacility
@@ -17,8 +18,8 @@ LIST_PATIENTS = PatientPermissions.can_list_patients.name
 
 
 def facilities_with_permission(user, permissions):
-    """Ids of the facilities where one of the user's roles has any of the
-    permissions, in any of the facility's organizations."""
+    """Ids of the facilities where one of the user's roles, in any of the
+    facility's organizations, has any of the permissions."""
     roles = AuthorizationHandler().get_role_from_permissions(permissions)
     return FacilityOrganizationUser.objects.filter(
         user=user,
@@ -40,12 +41,6 @@ def has_facility_permission(user, facility, permissions):
     )
 
 
-def primary_facility_patients(facility_ids):
-    return PatientPrimaryFacility.objects.filter(
-        facility_id__in=facility_ids, patient__deleted=False
-    ).values("patient_id")
-
-
 def handler_before(handler, name):
     """The handler that would answer ``name`` if ``handler`` were not
     registered, so that the override keeps Care's and earlier plugs' rules."""
@@ -62,24 +57,23 @@ def handler_before(handler, name):
 
 
 class PrimaryFacilityPatientAccess(AuthorizationHandler):
-    """Adds the patients of the user's primary facilities to what Care allows.
-
-    Only listing and viewing the patient record change: clinical data and
-    every write still follow Care's rules.
-    """
+    """Adds the patients of the user's primary facilities to what the earlier
+    handlers allow."""
 
     def get_filtered_patients(self, qs, user):
         earlier = handler_before(PrimaryFacilityPatientAccess, "get_filtered_patients")
+        visible = earlier.get_filtered_patients(qs, user)
         if user.is_superuser:
-            return earlier.get_filtered_patients(qs, user)
+            return visible
         facility_ids = list(facilities_with_permission(user, [LIST_PATIENTS]))
         if not facility_ids:
-            return earlier.get_filtered_patients(qs, user)
-        visible = earlier.get_filtered_patients(Patient.objects.all(), user)
-        return qs.filter(
-            Q(pk__in=visible.values("pk"))
-            | Q(pk__in=primary_facility_patients(facility_ids))
-        )
+            return visible
+        primary = PatientPrimaryFacility.objects.filter(
+            facility_id__in=facility_ids
+        ).values("patient_id")
+        # Handlers narrow the queryset they are given, so both sides are
+        # subsets of qs and their union reads the patients once.
+        return visible | qs.filter(pk__in=primary)
 
     def can_view_patient_obj(self, user, patient):
         earlier = handler_before(PrimaryFacilityPatientAccess, "can_view_patient_obj")
