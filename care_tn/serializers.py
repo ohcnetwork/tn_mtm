@@ -3,6 +3,7 @@ from decimal import Decimal
 from django.db import transaction
 from rest_framework import serializers
 
+from care.emr.models.organization import Organization
 from care.emr.models.patient import Patient
 from care.emr.resources.patient.spec import GenderChoices
 from care.emr.tagging.base import PatientFacilityTagManager, PatientInstanceTagManager
@@ -146,6 +147,41 @@ class HouseholdSerializer(serializers.ModelSerializer):
             )
             tags.append(tag)
         household.tags.set(tags)
+
+
+class FacilityHouseholdCreateSerializer(HouseholdSerializer):
+    """A household that a facility's staff register in an area it serves."""
+
+    organization = serializers.UUIDField()
+
+    def validate_organization(self, value):
+        area = Organization.objects.filter(org_type="govt", external_id=value).first()
+        if area is None:
+            raise serializers.ValidationError("Choose a government area.")
+        # A facility serves the areas under its own area.
+        served = self.context["facility"].geo_organization_id
+        if served is None or (area.pk != served and served not in area.parent_cache):
+            raise serializers.ValidationError("Choose an area this facility serves.")
+        return area
+
+    def to_representation(self, household):
+        return HouseholdSerializer(household, context=self.context).data
+
+
+class FacilityAreaSerializer(serializers.ModelSerializer):
+    id = serializers.UUIDField(source="external_id", read_only=True)
+    parents = serializers.SerializerMethodField()
+    households = serializers.IntegerField(read_only=True)
+
+    class Meta:
+        model = Organization
+        fields = ("id", "name", "parents", "households")
+        read_only_fields = fields
+
+    def get_parents(self, area) -> list[str]:
+        # Names of the areas between the facility's own area and this one.
+        names = self.context["parent_names"]
+        return [names[pk] for pk in area.parent_cache if pk in names]
 
 
 def instance_tags(patient):

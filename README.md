@@ -91,6 +91,10 @@ Care returns results for organizations the caller can view or manage, including 
 
 A facility's households can belong to several organizations. A role with `can_view_tn_households` or `can_manage_tn_households` in any of the facility's organizations lets the caller see all of them. Household permissions in a government organization do not grant access to the facility list. A caller without facility access gets 403, and an unknown or deleted facility returns 404.
 
+`POST /api/care_tn/facilities/{facility_id}/households/` registers a household for the facility: `{"organization": "<area UUID>", "address": "12 Market Street"}`, with optional `latitude`, `longitude` and `tags`. The area must be a government organization under the facility's own `geo_organization`, or the request gets 400 on `organization`. The caller needs `can_manage_tn_households` in one of the facility's organizations or in the area. It returns 201 with the household record, its `facility` set to this facility.
+
+`GET /api/care_tn/facilities/{facility_id}/areas/` lists the areas to choose from, for anyone with facility household access. Without `search` it lists the areas that hold the facility's households. With `search` it matches the lowest areas under the facility's own area by their name or their parent's name, areas with the facility's households first. Each area has its `id`, `name`, `households` (the facility's households there) and `parents`, the names of the areas between the facility's area and this one, since ward names repeat.
+
 `GET /api/care_tn/facilities/{facility_id}/households/stats/` counts the same households for the status tabs. It returns `total`, `verified`, `not_verified` and `not_visited`, and `areas` with the same counts per owning organization, including its `organization` UUID and `name`. Areas are sorted by name. A household tagged both **Address verified** and **Visited, not verified** counts as verified.
 
 ## API
@@ -105,6 +109,7 @@ All paths are relative to `/api/care_tn/organizations/{organization_id}/househol
 | PUT, PATCH | `{household_id}/` | Update the address |
 | DELETE | `{household_id}/` | Soft-delete the household → 204 |
 | GET | `{household_id}/patients/` | Paginated list of visible members |
+| POST | `{household_id}/patients/` | Register a new person in Care and add them → 201 with the member |
 | PUT | `{household_id}/patients/{patient_id}/` | Add a member → 204 |
 | DELETE | `{household_id}/patients/{patient_id}/` | Remove a visible member → 204 |
 | POST | `import-nhm/` | Preview or apply an NHM address import |
@@ -112,9 +117,11 @@ All paths are relative to `/api/care_tn/organizations/{organization_id}/househol
 | POST | `lookup-ration-card/` | Preview a PDS household using its 12-digit ration card number |
 | POST | `import-pds/` | Save the reviewed PDS household and its members together (`import-aadhaar/` also remains available) |
 
-The list endpoints accept `limit` and `offset` and return `{"count": ..., "results": [...]}`. Household records contain `id`, `organization`, `facility`, `address`, the PDS details below, `family_head`, `tags`, `latitude`, `longitude`, `modified_date` and `updated_by`. The `facility` is a Care facility UUID or `null`. `updated_by` is the last staff user to save the household, with `id`, `username`, `first_name` and `last_name`, or `null`. The API returns it but does not change it. Scripts set `Household.facility` directly. Patient summaries contain `id`, `name`, `gender`, `year_of_birth` and the PDS `relationship` when available. Household members also have `instance_tags` and `facility_tags`, rendered like the same fields in Care's patient API: each tag config has its `id`, `display`, `category`, `description`, `priority`, `metadata` (colour and icon), `parent` chain and, when set, `expiry` and `expired`. `facility_tags` holds the tags of the household's facility, or nothing when the household has no facility.
+The list endpoints accept `limit` and `offset` and return `{"count": ..., "results": [...]}`. Household records contain `id`, `organization`, `facility`, `address`, the PDS details below, `family_head`, `tags`, `latitude`, `longitude`, `modified_date` and `updated_by`. The `facility` is a Care facility UUID or `null`. `updated_by` is the last staff user to save the household, with `id`, `username`, `first_name` and `last_name`, or `null`. The API returns it but does not change it. The facility create endpoint sets `Household.facility`; otherwise imports and scripts set it. Patient summaries contain `id`, `name`, `gender`, `year_of_birth` and the PDS `relationship` when available. Household members also have `instance_tags` and `facility_tags`, rendered like the same fields in Care's patient API: each tag config has its `id`, `display`, `category`, `description`, `priority`, `metadata` (colour and icon), `parent` chain and, when set, `expiry` and `expired`. `facility_tags` holds the tags of the household's facility, or nothing when the household has no facility.
 
 The household list also accepts `address` for case-insensitive address search, `visit_status` with `not_visited`, `not_verified`, or `verified`, and `smart_card_number` for an exact 12-digit card number. The card filter matches the household's keyed hash of the number, so it needs `PDS_IDENTITY_KEY`. Search and status filters apply before pagination within the selected organization. `ordering` sorts by `address` or `modified_date`, with a `-` prefix for descending. The default is the most recently created household first. Households with both visit tags count as verified in lists and stats.
+
+Registering a person takes the body of Care's `POST /api/v1/patient/`; `geo_organization` defaults to the household's area. Care's own checks apply, including `can_create_patient`, and its errors come back unchanged. The patient, the membership and the primary facility are saved together or not at all.
 
 Membership writes take no request body and can be retried. Adding a patient who is unavailable to the caller returns 404. Removing an absent or invisible member returns 204.
 

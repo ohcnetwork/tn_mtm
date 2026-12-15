@@ -13,6 +13,7 @@ from care_tn.pds_views import (
     PDSRationCardLookupView,
 )
 from care_tn.views import (
+    FacilityAreaListView,
     FacilityHouseholdListView,
     FacilityHouseholdStatsView,
     HouseholdStatsView,
@@ -46,6 +47,11 @@ urlpatterns = [
         "facilities/<uuid:facility_id>/households/",
         FacilityHouseholdListView.as_view(),
         name="tn-facility-households",
+    ),
+    path(
+        "facilities/<uuid:facility_id>/areas/",
+        FacilityAreaListView.as_view(),
+        name="tn-facility-areas",
     ),
     path(
         "facilities/<uuid:facility_id>/households/stats/",

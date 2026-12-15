@@ -2,9 +2,11 @@ import operator
 from functools import reduce
 
 from django.db import transaction
-from django.db.models import F, OuterRef, Q, Subquery
+from django.db.models import Count, F, OuterRef, Q, Subquery
+from django.db.models.functions import Coalesce
 from django.shortcuts import get_object_or_404
 from django.utils.functional import cached_property
+from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter, extend_schema, extend_schema_view
 from rest_framework import status
 from rest_framework.decorators import action
@@ -15,13 +17,16 @@ from rest_framework.exceptions import (
     ValidationError,
 )
 from rest_framework.filters import OrderingFilter
-from rest_framework.generics import ListAPIView
+from rest_framework.generics import ListAPIView, ListCreateAPIView
 from rest_framework.parsers import JSONParser
 from rest_framework.permissions import SAFE_METHODS
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework.viewsets import ModelViewSet, ReadOnlyModelViewSet
 
+from care.emr.api.viewsets.base import emr_exception_handler
+from care.emr.api.viewsets.patient import PatientViewSet
+from care.emr.locks.billing import PatientCreateLock
 from care.emr.models.organization import Organization
 from care.emr.models.patient import Patient, PatientIdentifier, PatientIdentifierConfig
 from care.emr.models.tag_config import TagConfig
@@ -54,6 +59,8 @@ from care_tn.pds_import import family_source_key, identity_secret
 from care_tn.permissions import HouseholdPermissions
 from care_tn.provider_errors import HouseholdProviderUnavailable
 from care_tn.serializers import (
+    FacilityAreaSerializer,
+    FacilityHouseholdCreateSerializer,
     FacilityHouseholdStatsSerializer,
     HouseholdListFilterSerializer,
     HouseholdPatientSerializer,
@@ -236,21 +243,49 @@ def filter_households(households, query_params):
     return households
 
 
-def facility_households(facility_id, user):
-    facility = get_object_or_404(Facility.objects.all(), external_id=facility_id)
+HOUSEHOLD_ACCESS = [
+    HouseholdPermissions.can_view_tn_households.name,
+    HouseholdPermissions.can_manage_tn_households.name,
+]
+
+
+def facility_with_household_access(facility_id, user):
+    facility = get_object_or_404(
+        Facility.objects.select_related("geo_organization"), external_id=facility_id
+    )
     # A role that can view or manage households, in any of the facility's
     # organizations, gives access to all of its households, whichever
     # government organization they belong to.
-    if not has_facility_permission(
-        user,
-        facility,
-        [
-            HouseholdPermissions.can_view_tn_households.name,
-            HouseholdPermissions.can_manage_tn_households.name,
-        ],
-    ):
+    if not has_facility_permission(user, facility, HOUSEHOLD_ACCESS):
         raise PermissionDenied("You do not have access to this facility")
+    return facility
+
+
+def households_of(facility):
     return Household.objects.filter(facility=facility, organization__deleted=False)
+
+
+def facility_households(facility_id, user):
+    return households_of(facility_with_household_access(facility_id, user))
+
+
+def add_member(household, patient):
+    household.patients.add(patient)
+    if household.facility_id:
+        # A member without a primary facility takes the household's.
+        PatientPrimaryFacility.objects.get_or_create(
+            patient=patient, defaults={"facility_id": household.facility_id}
+        )
+    refresh_family_head(household)
+
+
+def register_patient(request, data):
+    """Create a patient as Care's patient API does, with its checks."""
+    view = PatientViewSet(
+        request=request, action="create", args=(), kwargs={}, format_kwarg=None
+    )
+    created = view.handle_create(data)
+    return Patient.objects.get(external_id=created["id"])
 
 
 @extend_schema_view(
@@ -313,6 +348,12 @@ class HouseholdViewSet(HouseholdOrganizationAccess, ModelViewSet):
         instance.updated_by = self.request.user
         instance.save(update_fields=["deleted", "updated_by", "modified_date"])
 
+    def get_exception_handler(self):
+        # Registering a person answers as Care's patient API does.
+        if self.action == "create_patient":
+            return emr_exception_handler
+        return super().get_exception_handler()
+
     def filter_visible_patients(self, patients):
         return AuthorizationController.call(
             "get_filtered_patients", patients, self.request.user
@@ -350,6 +391,34 @@ class HouseholdViewSet(HouseholdOrganizationAccess, ModelViewSet):
             HouseholdPatientSerializer(patients, many=True, context=context).data
         )
 
+    @extend_schema(
+        description=(
+            "Register a person in Care and add them to the household, in one "
+            "transaction. Takes Care's patient create body; geo_organization "
+            "defaults to the household's area."
+        ),
+        request=OpenApiTypes.OBJECT,
+        responses={201: HouseholdPatientSerializer},
+    )
+    @patients.mapping.post
+    @transaction.atomic
+    def create_patient(self, request, *args, **kwargs):
+        household = self.get_object()
+        data = dict(request.data)
+        data.setdefault("geo_organization", str(self.organization.external_id))
+        patient = register_patient(request, data)
+        try:
+            add_member(household, patient)
+        except Exception:
+            # Care frees its patient create lock when the request commits,
+            # which this one will not: free it now, or registration stalls.
+            PatientCreateLock().release()
+            raise
+        member = HouseholdPatientSerializer(
+            patient, context={"facility": household.facility}
+        )
+        return Response(member.data, status=status.HTTP_201_CREATED)
+
     @extend_schema(request=None, responses={204: None})
     @action(
         detail=True,
@@ -370,13 +439,7 @@ class HouseholdViewSet(HouseholdOrganizationAccess, ModelViewSet):
         ) or patients.filter(external_id=patient_id, created_by=request.user).first()
         if patient is None:
             raise NotFound
-        household.patients.add(patient)
-        if household.facility_id:
-            # A member without a primary facility takes the household's.
-            PatientPrimaryFacility.objects.get_or_create(
-                patient=patient, defaults={"facility_id": household.facility_id}
-            )
-        refresh_family_head(household)
+        add_member(household, patient)
         return Response(status=status.HTTP_204_NO_CONTENT)
 
     @extend_schema(request=None, responses={204: None})
@@ -399,20 +462,131 @@ class HouseholdViewSet(HouseholdOrganizationAccess, ModelViewSet):
     get=extend_schema(
         parameters=HOUSEHOLD_LIST_PARAMETERS,
         responses=HouseholdSerializer(many=True),
-    )
+    ),
+    post=extend_schema(
+        request=FacilityHouseholdCreateSerializer,
+        responses={201: HouseholdSerializer},
+    ),
 )
-class FacilityHouseholdListView(ListAPIView):
-    serializer_class = HouseholdSerializer
+class FacilityHouseholdListView(ListCreateAPIView):
     pagination_class = ListPagination
+
+    def get_serializer_class(self):
+        if self.request.method == "POST":
+            return FacilityHouseholdCreateSerializer
+        return HouseholdSerializer
+
+    @cached_property
+    def facility(self):
+        return facility_with_household_access(
+            self.kwargs["facility_id"], self.request.user
+        )
+
+    def get_serializer_context(self):
+        context = super().get_serializer_context()
+        if not getattr(self, "swagger_fake_view", False):
+            context["facility"] = self.facility
+        return context
 
     def get_queryset(self):
         if getattr(self, "swagger_fake_view", False):
             return Household.objects.none()
-        households = facility_households(self.kwargs["facility_id"], self.request.user)
-        households = filter_households(households, self.request.query_params)
+        households = filter_households(
+            households_of(self.facility), self.request.query_params
+        )
         return households.select_related(
             "organization", "facility", "family_head", "updated_by"
         ).prefetch_related("tags")
+
+    def perform_create(self, serializer):
+        user = self.request.user
+        area = serializer.validated_data["organization"]
+        manage = [HouseholdPermissions.can_manage_tn_households.name]
+        # Staff who manage households in the facility, or in the area, may
+        # register one there.
+        if not (
+            has_facility_permission(user, self.facility, manage)
+            or AuthorizationHandler().check_permission_in_organization(
+                manage, user, [area.pk, *area.parent_cache]
+            )
+        ):
+            raise PermissionDenied("You cannot add households to this facility.")
+        serializer.save(facility=self.facility, created_by=user, updated_by=user)
+
+
+@extend_schema_view(
+    get=extend_schema(
+        parameters=[
+            OpenApiParameter(
+                "search",
+                str,
+                description=(
+                    "Match the area's name or its parent's. Without it, list the "
+                    "areas that hold the facility's households."
+                ),
+            )
+        ]
+    )
+)
+class FacilityAreaListView(ListAPIView):
+    """The areas a facility's staff can register households in."""
+
+    serializer_class = FacilityAreaSerializer
+    pagination_class = ListPagination
+
+    @cached_property
+    def facility(self):
+        return facility_with_household_access(
+            self.kwargs["facility_id"], self.request.user
+        )
+
+    def get_queryset(self):
+        if getattr(self, "swagger_fake_view", False):
+            return Organization.objects.none()
+        facility = self.facility
+        held = households_of(facility).filter(organization=OuterRef("pk"))
+        search = self.request.query_params.get("search", "").strip()[:100]
+        served = facility.geo_organization_id
+        if not search:
+            areas = Organization.objects.filter(
+                pk__in=households_of(facility).values("organization_id")
+            )
+        elif served is None:
+            areas = Organization.objects.none()
+        else:
+            # The lowest areas, where households are registered.
+            areas = Organization.objects.filter(
+                Q(name__icontains=search) | Q(parent__name__icontains=search),
+                org_type="govt",
+                has_children=False,
+                parent_cache__contains=[served],
+            )
+        return areas.annotate(
+            households=Coalesce(
+                Subquery(
+                    held.order_by()
+                    .values("organization")
+                    .annotate(count=Count("pk"))
+                    .values("count")
+                ),
+                0,
+            )
+        ).order_by("-households", "parent__name", "name", "pk")
+
+    def list(self, request, *args, **kwargs):
+        page = self.paginate_queryset(self.get_queryset())
+        context = {
+            **self.get_serializer_context(),
+            "parent_names": self.parent_names(page),
+        }
+        serializer = self.get_serializer_class()(page, many=True, context=context)
+        return self.get_paginated_response(serializer.data)
+
+    def parent_names(self, areas):
+        served = self.facility.geo_organization
+        above = {*served.parent_cache, served.pk} if served else set()
+        ids = {pk for area in areas for pk in area.parent_cache} - above
+        return dict(Organization.objects.filter(pk__in=ids).values_list("pk", "name"))
 
 
 class FacilityHouseholdStatsView(APIView):
